@@ -41,6 +41,28 @@ Side-by-side pages with free tiers, credit costs, rate limits and features, each
 - [Exa alternative: Clawifi vs Exa](https://clawifi.dev/compare/exa)
 - [Jina Reader alternative: Clawifi vs Jina Reader](https://clawifi.dev/compare/jina-reader)
 
+## Migrating from the Google Custom Search JSON API
+
+Google's Custom Search JSON API is closed to new customers, and existing customers have until January 1, 2027 to move ([Google](https://developers.google.com/custom-search/v1/overview)). Clawifi's `POST /search/free` takes the same kind of call: `q` becomes `query`, `num` becomes `max_results` (up to 50), `dateRestrict` becomes `time_range` (`day`, `week`, `month` or `year`), `gl` and `lr` become `country` and `language`, and there is no search engine ID: limit sites with `include_domains`. Results come back as `results[]` with `title`, `url` and `snippet`. The order differs from Google's, because Clawifi merges several engines and its own index.
+
+```bash
+curl -X POST https://api.clawifi.dev/search/free \
+  -H "Authorization: Bearer $CLAWIFI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"model context protocol","max_results":10,"time_range":"month","country":"us","language":"en"}'
+```
+
+```python
+from clawifi import Clawifi
+
+client = Clawifi()  # reads CLAWIFI_API_KEY
+result = client.search_free("model context protocol", max_results=10, time_range="month", country="us", language="en")
+for r in result["results"]:
+    print(r["rank"], r["title"], r["url"])
+```
+
+The full parameter map, what changes after the move and the cost: [Google Custom Search API alternative](https://clawifi.dev/answers/google-custom-search-api-alternative?utm_source=github&utm_medium=readme&utm_campaign=clawifi-mcp).
+
 ## One-click install (hosted server, no key needed to try)
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=clawifi&config=eyJ1cmwiOiJodHRwczovL2FwaS5jbGF3aWZpLmRldi9tY3AifQ%3D%3D)
