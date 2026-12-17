@@ -48,7 +48,7 @@
       "headers": [
         {
           "name": "Authorization",
-          "description": "Bearer token with your Clawifi API key. Optional: without it only search_free, fetch_url, scrape_url and map_site work, at 12/min and 50/day per address.",
+          "description": "Bearer token with your Clawifi API key. Optional: without it search, read, map, crawl and extract work at 12/min and 50/day per address, with lower limits.",
           "value": "Bearer {clawifi_api_key}",
           "isRequired": false,
           "isSecret": true,

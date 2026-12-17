@@ -20,16 +20,17 @@ This package is a thin client over the hosted Clawifi API (hosted API version 1.
 
 ## Free web search MCP server, no API key
 
-The hosted MCP server at `https://api.clawifi.dev/mcp` works without an API key or sign-up. Four tools are open to everyone:
+The hosted MCP server at `https://api.clawifi.dev/mcp` works without an API key or sign-up. It lists five tools, and all five are open to everyone:
 
 | Tool | What it does |
 | --- | --- |
-| `search_free` | Web search across several engines at once, ranked results with source URLs |
-| `fetch_url` | Read a page or PDF as clean Markdown, or only the passages that answer a `query` |
-| `scrape_url` | Structured content from a URL |
-| `map_site` | List a site's URLs from robots.txt, sitemaps, feeds and links |
+| `search` | Find pages on the web, ranked, with source URLs. With an account, `read_pages` also reads the top results, and `kind` searches papers or packages |
+| `read` | Read a page or PDF as clean Markdown, or only the passages that answer a `question` |
+| `map` | List a site's URLs from robots.txt, sitemaps and links |
+| `crawl` | Follow a site's links and return an excerpt of each page |
+| `extract` | Get named values from a page |
 
-Keyless calls are limited to 12 a minute and 50 a day per address. A free account (1,000 credits a month, no card) unlocks crawling, extraction, browser rendering, page monitoring and the rest of the tools.
+Keyless calls are limited to 12 a minute and 50 a day per address, with lower limits per call; a crawl counts as four. A free account (1,000 credits a month, no card) lifts those limits and unlocks search with reading, several addresses at once and browser rendering. The tool names the server listed before December 2026 (`search_free`, `fetch_url` and others) still answer.
 
 Use it to give Claude Code, Cursor, Codex, Claude Desktop, VS Code, Gemini CLI or any MCP client web search and page reading. Install lines are below.
 
@@ -161,7 +162,7 @@ Clawifi also runs a hosted MCP server, so nothing needs installing:
 
 The old host `api.clawifi.qzz.io` (API and `/mcp`) keeps working, so `CLAWIFI_API_BASE=https://api.clawifi.qzz.io` and existing remote configs need no change.
 
-Without a key the remote server offers a keyless tier of four tools, `search_free`, `fetch_url`, `scrape_url` and `map_site`, at 12 calls a minute and 50 a day per address. With a key you get the full tool list.
+The remote server lists `search`, `read`, `map`, `crawl` and `extract`. Without a key they work at 12 calls a minute and 50 a day per address, with lower limits per call. These are not the tools of the local server in this package, which are listed under [MCP tools](#mcp-tools).
 
 ## Credits
 
@@ -185,7 +186,7 @@ print(page["success"])
 
 An async client is also available as `clawifi.AsyncClawifi`.
 
-`search_content` searches and reads the top results; it is compact by default and `full=True` returns the full output:
+`search_content` searches and reads the top results, for 1 credit plus 1 for each page read (3 when the page needed a browser); it is compact by default and `full=True` returns the full output:
 
 ```python
 results = client.search_content("agent memory benchmarks", full=True)
@@ -232,6 +233,8 @@ The `estimate` MCP tool does the same from an agent: `estimate(operation="fetch"
 A `429` raises `ClawifiAPIError` with `retry_after` (seconds, from the `Retry-After` header) and `limit_scope` (which limit was hit, from `details.limit_scope`). Retryable calls wait out a `Retry-After` of up to 10 seconds before retrying; a longer one is raised straight away.
 
 ## MCP tools
+
+The tools of the local MCP server in this package (`python -m clawifi.mcp_server`). The hosted server lists the five tools under [Remote MCP](#remote-mcp).
 
 | Tool | What it does |
 | --- | --- |

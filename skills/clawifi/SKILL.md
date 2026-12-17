@@ -10,10 +10,10 @@ Clawifi searches many engines as one, reads pages and PDFs, and returns the pass
 ## Connect
 
 - Hosted MCP server: `https://api.clawifi.dev/mcp` (streamable HTTP).
-- Sign-in: MCP sign-in (OAuth 2.1). The free tools answer without an account; the first call that needs one asks the person to sign in or create a free account (1,000 credits a month, no card).
+- Sign-in: MCP sign-in (OAuth 2.1). The tools answer without an account within trial limits; the first call that needs one asks the person to sign in or create a free account (1,000 credits a month, no card).
 - Clients without MCP sign-in send `Authorization: Bearer <key>` with a key from https://clawifi.dev/account.
 - One line per client: https://clawifi.dev/install.md
-  - Claude Code: `claude mcp add --transport http clawifi https://api.clawifi.dev/mcp`, then `/mcp` to sign in.
+  - Claude Code: `claude mcp add --scope user --transport http clawifi https://api.clawifi.dev/mcp`, then open a new Claude Code session and run `/mcp` to sign in.
   - Codex: `codex mcp add clawifi --url https://api.clawifi.dev/mcp`, then `codex mcp login clawifi`.
 - HTTP API: JSON over HTTPS at `https://api.clawifi.dev` with the key as a bearer token. Reference: https://clawifi.dev/api-reference.md
 
@@ -21,27 +21,28 @@ Clawifi searches many engines as one, reads pages and PDFs, and returns the pass
 
 | Need | Tool (HTTP route) |
 |---|---|
-| Find pages on a topic | `search_free` (`POST /search/free`): free engines first, merged by rank; optional `include_domains`, `exclude_domains`, `time_range` |
-| Read one page or PDF as Markdown | `fetch_url` (`POST /fetch`) |
-| Only the passages that answer a question | `fetch_url` or `scrape_url` with `query` and `top_k` |
-| The whole page, not just the main content | `fetch_url` with `content_scope: "full"` (scripts and styles removed) |
-| A page that only appears once JavaScript runs | `fetch_url` with `render: "auto"` (browser only for a JavaScript shell; `"always"` always renders; needs a key) |
-| Structured fields from a page | `extract_url` (`POST /extract`) |
-| All URLs of a site | `map_site` (`POST /map`) |
-| Many pages of a site | `start_crawl` then `get_crawl` (`POST /crawl`) |
-| Long work in the background | `create_job` then `get_job` |
-| Earlier calls and their results | `list_history`, `read_artifact` |
-| Balance and plan | `credits`, `account` |
-| Price of a call before running it | `estimate`, or `"dry_run": true` on any paid HTTP call |
+| Find pages on a topic | `search` (`POST /search/free`); optional `include_domains`, `exclude_domains`, `time_range` |
+| An answer, not only links | `search` with `read_pages` 2 or 3 (`POST /search/content`): the passages of the top results that answer |
+| Papers or software packages | `search` with `kind: "papers"` or `"packages"` |
+| Read a page or PDF as Markdown | `read` (`POST /fetch`); `urls` takes one address or up to 10 |
+| Only the passages that answer a question | `read` with `question` (over HTTP: `query` and `top_k`) |
+| A page that only appears once JavaScript runs | `read` with `render: "auto"` (browser only when needed; `"always"` always renders) |
+| Structured fields from a page | `extract` with `fields` or a `preset` (`POST /extract`) |
+| All URLs of a site | `map` (`POST /map`) |
+| Several linked pages | `crawl`, up to 20 pages (`POST /crawl`); larger crawls: `POST /crawls` |
+| Long work, monitors, history, balance | HTTP API: `POST /jobs`, `/monitors`, `GET /history`, `GET /account/me` |
+| Price of a call before running it | `dry_run: true` on any tool or paid HTTP call |
+
+Each tool answer says which endpoint it used (`routed_to`) and what it cost (`credits_charged`). Tool names from before 1.18.4, such as `fetch_url` and `search_free`, still answer.
 
 ## What comes back
 
 Every endpoint page lists the fields it returns and the ones it does not: [search](https://clawifi.dev/docs/api/post-search-free.md), [fetch](https://clawifi.dev/docs/api/post-fetch.md), [scrape](https://clawifi.dev/docs/api/post-scrape.md), [extract](https://clawifi.dev/docs/api/post-extract.md).
 
-- Search results carry `url`, `title`, `snippet`, `rank`, `provider` and, when the engine gives a date, `published_at` / `modified_at`. No page text: read a result with `fetch_url`. An identical search within 60 seconds answers from the cache with `cache_hit: true` for 0 credits.
-- A page read carries `data.title`, `data.content_markdown`, `data.content_text`, `data.published_at` / `modified_at` when the page gives them, `data.fetched_at`, and `content_status` (`ok`, `thin`, `blocked`, `needs_javascript`, `not_found`). `data.page_text_chars` and `data.content_chars` say how much text the page had and how much was returned, `data.scope_used` says what the content covers (`main`, `whole`, `selector` or `full`) and `data.language` is the page's `<html lang>`. Not returned: `author`, a summary, favicon or `og:image`, a links list (use `scrape_url` with the `links` format).
+- Search results carry `url`, `title`, `snippet`, `rank`, `provider` and, when the engine gives a date, `published_at` / `modified_at`. No page text unless you set `read_pages`: read a result with `read`. An identical search within 60 seconds answers from the cache with `cache_hit: true` for 0 credits.
+- A page read carries `data.title`, `data.content_markdown`, `data.content_text`, `data.published_at` / `modified_at` when the page gives them, `data.fetched_at`, and `content_status` (`ok`, `thin`, `blocked`, `needs_javascript`, `not_found`). `data.page_text_chars` and `data.content_chars` say how much text the page had and how much was returned, `data.scope_used` says what the content covers (`main`, `whole`, `selector` or `full`) and `data.language` is the page's `<html lang>`. Not returned: `author`, a summary, favicon or `og:image`, a links list (use `POST /scrape` with the `links` format).
 
-Monitoring is on the HTTP API. A page monitor checks a page on a schedule, from every 5 minutes to once a month (`include_selectors` limits it to part of the page). A search monitor (`kind: "search"` with `query`) runs a search at most hourly and reports only results it has not seen before. Either can email its creator (`notify_email: true`) or call a signed webhook on change. Price it with `POST /monitors/estimate` (free), create it with `POST /monitors`, then read `GET /monitors/{id}/diffs`. `list_monitors` lists them over MCP. Details: https://clawifi.dev/docs/monitors.md
+Monitoring is on the HTTP API. A page monitor checks a page on a schedule, from every 5 minutes to once a month (`include_selectors` limits it to part of the page). A search monitor (`kind: "search"` with `query`) runs a search at most hourly and reports only results it has not seen before. Either can email its creator (`notify_email: true`) or call a signed webhook on change. Price it with `POST /monitors/estimate` (free), create it with `POST /monitors`, then read `GET /monitors/{id}/diffs`. `GET /monitors` lists them. Details: https://clawifi.dev/docs/monitors.md
 
 ## Costs
 
