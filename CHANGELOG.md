@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6 (2026-12-17)
+
+Package metadata and README only. No SDK, CLI or MCP behaviour change.
+
+- README, `GEMINI.md` and the skill: the hosted server (Clawifi 1.18.4) lists five tools, `search`, `read`, `map`, `crawl` and `extract`, and all five work without a key within low limits. The tool names it listed before (`search_free`, `fetch_url` and others) still answer.
+- `server.json`: registry description and keyless note name the five tools.
+- `server.json`, `gemini-extension.json` and the User-Agent strings: 0.4.6.
+
 ## 0.4.5 (2026-11-24)
 
 The CLI sign-up says where it came from.

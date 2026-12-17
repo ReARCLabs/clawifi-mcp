@@ -16,7 +16,7 @@ Official Python SDK, CLI, and MCP server for [Clawifi](https://clawifi.dev/?utm_
 
 Ranked #1 of 102 web search APIs by Overall score in [Datacircle's final benchmark](https://github.com/waynehamadi/gtm-api-benchmarks), as of 16 December 2026 (Clawifi tested on all 98 searches on 1 December 2026). Datacircle has since closed; its published results stay on GitHub.
 
-This package is a thin client over the hosted Clawifi API (hosted API version 1.14.0 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
+This package is a thin client over the hosted Clawifi API (hosted API version 1.18.4 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
 
 ## Free web search MCP server, no API key
 
