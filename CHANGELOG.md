@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.7 (2026-12-22)
+
+The hosted server needs an account for every call (Clawifi 1.20.8).
+
+- README, `GEMINI.md`, the skill and `server.json` no longer describe a trial without an account: MCP clients sign you in at the first call, others send an API key.
+- `clawifi init` names the line without a key "sign in from the browser".
+- `server.json`, `gemini-extension.json` and the User-Agent strings: 0.4.7.
+
 ## 0.4.6 (2026-12-17)
 
 Package metadata and README only. No SDK, CLI or MCP behaviour change.

@@ -10,7 +10,7 @@ Clawifi searches many engines as one, reads pages and PDFs, and returns the pass
 ## Connect
 
 - Hosted MCP server: `https://api.clawifi.dev/mcp` (streamable HTTP).
-- Sign-in: MCP sign-in (OAuth 2.1). The tools answer without an account within trial limits; the first call that needs one asks the person to sign in or create a free account (1,000 credits a month, no card).
+- Sign-in: MCP sign-in (OAuth 2.1). Every call needs an account: the first one asks the person to sign in or create a free account (1,000 credits a month, no card).
 - Clients without MCP sign-in send `Authorization: Bearer <key>` with a key from https://clawifi.dev/account.
 - One line per client: https://clawifi.dev/install.md
   - Claude Code: `claude mcp add --scope user --transport http clawifi https://api.clawifi.dev/mcp`, then open a new Claude Code session and run `/mcp` to sign in.

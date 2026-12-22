@@ -89,7 +89,7 @@ def detect_clients(
             lines=[
                 ("local (stdio)", f"claude mcp add --env {KEY_VAR}=${KEY_VAR} --transport stdio {SERVER_NAME} -- clawifi-mcp"),
                 ("remote", f'claude mcp add --transport http {SERVER_NAME} {REMOTE_MCP_URL} --header "Authorization: Bearer ${KEY_VAR}"'),
-                ("remote, keyless tier", f"claude mcp add --transport http {SERVER_NAME} {REMOTE_MCP_URL}"),
+                ("remote, sign in from the browser", f"claude mcp add --transport http {SERVER_NAME} {REMOTE_MCP_URL}"),
             ],
         )
     )
@@ -104,7 +104,7 @@ def detect_clients(
             lines=[
                 ("local (stdio)", f"codex mcp add {SERVER_NAME} --env {KEY_VAR}=${KEY_VAR} -- clawifi-mcp"),
                 ("remote", f"codex mcp add {SERVER_NAME} --url {REMOTE_MCP_URL} --bearer-token-env-var {KEY_VAR}"),
-                ("remote, keyless tier", f"codex mcp add {SERVER_NAME} --url {REMOTE_MCP_URL}"),
+                ("remote, sign in from the browser", f"codex mcp add {SERVER_NAME} --url {REMOTE_MCP_URL}"),
             ],
         )
     )
@@ -172,7 +172,7 @@ def detect_clients(
 def print_setup(clients: list[ClientSetup], *, api_key: str | None, show_all: bool, out: TextIO) -> None:
     print(f"Clawifi MCP setup. API key ({KEY_VAR}): {mask_key(api_key)}", file=out)
     print(f"Remote MCP: {REMOTE_MCP_URL} (streamable HTTP, Authorization: Bearer <key>).", file=out)
-    print("Without a key the remote server offers search_free, fetch_url, scrape_url and map_site at 12/min and 50/day.", file=out)
+    print("Without a key, the client asks you to sign in or create a free account (1,000 credits a month) at the first call.", file=out)
     shown = [client for client in clients if client.detected or show_all]
     if not shown:
         print("\nNo MCP clients found. Run `clawifi init --all` to see every client's install lines.", file=out)

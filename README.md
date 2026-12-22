@@ -16,21 +16,21 @@ Official Python SDK, CLI, and MCP server for [Clawifi](https://clawifi.dev/?utm_
 
 Ranked #1 of 102 web search APIs by Overall score in [Datacircle's final benchmark](https://github.com/waynehamadi/gtm-api-benchmarks), as of 16 December 2026 (Clawifi tested on all 98 searches on 1 December 2026). Datacircle has since closed; its published results stay on GitHub.
 
-This package is a thin client over the hosted Clawifi API (hosted API version 1.18.4 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
+This package is a thin client over the hosted Clawifi API (hosted API version 1.20.8 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
 
-## Free web search MCP server, no API key
+## Hosted web search MCP server
 
-The hosted MCP server at `https://api.clawifi.dev/mcp` works without an API key or sign-up. It lists five tools, and all five are open to everyone:
+Add `https://api.clawifi.dev/mcp` to your client. There is no key to copy: the client asks you to sign in, or to create a free account (1,000 credits a month, no card), at the first call. It has five tools:
 
 | Tool | What it does |
 | --- | --- |
-| `search` | Find pages on the web, ranked, with source URLs. With an account, `read_pages` also reads the top results, and `kind` searches papers or packages |
+| `search` | Find pages on the web, ranked, with source URLs. `read_pages` also reads the top results, and `kind` searches papers or packages |
 | `read` | Read a page or PDF as clean Markdown, or only the passages that answer a `question` |
 | `map` | List a site's URLs from robots.txt, sitemaps and links |
 | `crawl` | Follow a site's links and return an excerpt of each page |
 | `extract` | Get named values from a page |
 
-Keyless calls are limited to 12 a minute and 50 a day per address, with lower limits per call; a crawl counts as four. A free account (1,000 credits a month, no card) lifts those limits and unlocks search with reading, several addresses at once and browser rendering. The tool names the server listed before December 2026 (`search_free`, `fetch_url` and others) still answer.
+A client without a sign-in screen sends an API key instead. The tool names the server listed before December 2026 (`search_free`, `fetch_url` and others) still answer.
 
 Use it to give Claude Code, Cursor, Codex, Claude Desktop, VS Code, Gemini CLI or any MCP client web search and page reading. Install lines are below.
 
@@ -65,7 +65,7 @@ for r in result["results"]:
 
 The full parameter map, what changes after the move and the cost: [Google Custom Search API alternative](https://clawifi.dev/answers/google-custom-search-api-alternative?utm_source=github&utm_medium=readme&utm_campaign=clawifi-mcp).
 
-## One-click install (hosted server, no key needed to try)
+## One-click install (hosted server)
 
 [![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=clawifi&config=eyJ1cmwiOiJodHRwczovL2FwaS5jbGF3aWZpLmRldi9tY3AifQ%3D%3D)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Clawifi-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522clawifi%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fapi.clawifi.dev%252Fmcp%2522%257D)
@@ -76,9 +76,9 @@ Gemini CLI:
 gemini extensions install https://github.com/ReARCLabs/clawifi-mcp
 ```
 
-Then run `/mcp auth clawifi` in Gemini CLI to sign in when a tool asks.
+Then run `/mcp auth clawifi` in Gemini CLI to sign in.
 
-All three add the hosted remote server `https://api.clawifi.dev/mcp`. No key to copy: the free tools work at once, and your client asks you to sign in (a free account, 1,000 credits a month) when a call needs one. One line for every other client (Claude Code, Codex, Claude, ChatGPT, Hermes): [clawifi.dev/install](https://clawifi.dev/install?utm_source=github&utm_medium=readme&utm_campaign=mcp_install).
+All three add the hosted remote server `https://api.clawifi.dev/mcp`. No key to copy: your client asks you to sign in, or to create a free account (1,000 credits a month), at the first call. One line for every other client (Claude Code, Codex, Claude, ChatGPT, Hermes): [clawifi.dev/install](https://clawifi.dev/install?utm_source=github&utm_medium=readme&utm_campaign=mcp_install).
 
 ## Agent skill
 
@@ -158,11 +158,11 @@ The billable tools (`fetch`, `scrape`, `extract`, `map_site`, `crawl`, `search_f
 Clawifi also runs a hosted MCP server, so nothing needs installing:
 
 - URL: `https://api.clawifi.dev/mcp` (streamable HTTP)
-- Auth: `Authorization: Bearer <your key>`, or the `X-Clawifi-Api-Key: <your key>` header
+- Auth: sign in from the client (OAuth 2.1), or send `Authorization: Bearer <your key>`, or the `X-Clawifi-Api-Key: <your key>` header
 
 The old host `api.clawifi.qzz.io` (API and `/mcp`) keeps working, so `CLAWIFI_API_BASE=https://api.clawifi.qzz.io` and existing remote configs need no change.
 
-The remote server lists `search`, `read`, `map`, `crawl` and `extract`. Without a key they work at 12 calls a minute and 50 a day per address, with lower limits per call. These are not the tools of the local server in this package, which are listed under [MCP tools](#mcp-tools).
+The remote server lists `search`, `read`, `map`, `crawl` and `extract`. Every call needs an account; listing the tools does not. These are not the tools of the local server in this package, which are listed under [MCP tools](#mcp-tools).
 
 ## Credits
 
