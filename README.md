@@ -174,6 +174,8 @@ clawifi credits
 
 The `credits` MCP tool and `client.credits()` show your own usage and balance instead.
 
+To pay through AWS, Clawifi is on AWS Marketplace as [pay as you go](https://aws.amazon.com/marketplace/pp/prodview-7fblif63ikqxw) with no monthly fee, as [monthly or yearly plans](https://aws.amazon.com/marketplace/pp/prodview-klji7ngvoblvs), and as the [MCP server listing](https://aws.amazon.com/marketplace/pp/prodview-d55vn25l2dlva) with the same plans.
+
 ## Use as a Python SDK
 
 ```python
