@@ -22,7 +22,14 @@ class ClawifiError(Exception):
 
 
 class ClawifiTransportError(ClawifiError):
-    """Raised when the HTTP transport fails before Clawifi returns an error payload."""
+    """Raised when the HTTP transport fails before Clawifi returns an error payload.
+
+    The call may have run. idempotency_key is the key it was sent with (None for a read): the same call with
+    idempotency_key= this one gets the first call's answer and is not billed again."""
+
+    def __init__(self, message: object = "", *args: object, idempotency_key: str | None = None) -> None:
+        super().__init__(message, *args)
+        self.idempotency_key = idempotency_key
 
 
 class ClawifiDryRunUnsupportedError(ClawifiError):
@@ -57,6 +64,7 @@ class ClawifiAPIError(ClawifiError):
         self.details = details or {}
         self.response = response or {}
         self.retry_after = retry_after
+        self.idempotency_key: str | None = None  # the key the failed call was sent with; None for a read
 
     @property
     def limit_scope(self) -> str | None:

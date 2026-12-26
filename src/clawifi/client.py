@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Iterator
 
@@ -13,9 +14,13 @@ from clawifi.errors import ClawifiAPIError, ClawifiDryRunIgnoredError, ClawifiDr
 
 DEFAULT_API_BASE = "https://api.clawifi.dev"
 RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
-TERMINAL_JOB_STATUSES = {"succeeded", "failed", "cancelled"}
-TERMINAL_CRAWL_STATUSES = {"succeeded", "partial", "failed", "stopped", "interrupted"}
+TERMINAL_JOB_STATUSES = {"succeeded", "failed", "cancelled", "interrupted"}
+TERMINAL_CRAWL_STATUSES = {"succeeded", "partial", "failed", "stopped", "interrupted", "credits_exhausted"}
 MAX_RETRY_AFTER_SECONDS = 10.0
+# A retry can reach the API while the first attempt still runs there (409 idempotency_key_in_progress): how long to wait
+# for that answer. After it the error is raised with its idempotency_key, to ask again with.
+IN_PROGRESS_MAX_SECONDS = 120.0
+IN_PROGRESS_WAIT_SECONDS = 2.0
 DRY_RUN_MIN_API_VERSION = (1, 7, 0)
 # Billable operations that accept dry_run, and the field their first argument fills. The API (1.7.0) also takes
 # dry_run on POST /jobs; any other POST route answers 422 to a dry_run key, even false, so the client sends the key
@@ -74,13 +79,21 @@ class _BaseClient:
         self._dry_run_checked = False
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json", "User-Agent": "clawifi/0.4.7"}
+        headers = {"Accept": "application/json", "User-Agent": "clawifi/0.4.8"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
     def _url(self, path: str) -> str:
         return f"{self.config.api_base}/{path.lstrip('/')}"
+
+    @staticmethod
+    def _idempotency_key(method: str, idempotent: bool, key: str | None) -> str | None:
+        """One Idempotency-Key for every attempt of a repeatable write: the API runs and bills it once, and answers a
+        repeat with the first answer. A read needs none."""
+        if method.upper() in {"GET", "HEAD"}:
+            return None
+        return key or (str(uuid.uuid4()) if idempotent else None)
 
     @staticmethod
     def _should_retry(method: str, idempotent: bool, status_code: int, retry_after: float | None = None) -> bool:
@@ -126,35 +139,47 @@ class Clawifi(_BaseClient):
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False) -> dict[str, Any]:
-        attempts = self.config.max_retries + 1
-        for attempt in range(attempts):
+    def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
+        key = self._idempotency_key(method, idempotent, idempotency_key)
+        headers = {"Idempotency-Key": key} if key else None
+        retries_left = self.config.max_retries
+        running_until: float | None = None
+        while True:
             try:
-                response = self._client.request(method, self._url(path), json=json, params=params)
-            except httpx.HTTPError as exc:
-                raise ClawifiTransportError(str(exc)) from exc
-            if response.status_code < 400:
-                return _decode_response(response)
-            payload = _decode_response(response)
+                response = self._client.request(method, self._url(path), json=json, params=params, headers=headers)
+                if response.status_code < 400:
+                    return _decode_response(response)
+                payload = _decode_response(response)
+            except (httpx.HTTPError, ClawifiTransportError) as exc:
+                raise ClawifiTransportError(str(exc), idempotency_key=key) from exc
             retry_after = parse_retry_after(response.headers.get("Retry-After"))
-            if attempt < attempts - 1 and self._should_retry(method, idempotent, response.status_code, retry_after):
-                if retry_after:
-                    time.sleep(retry_after)
+            failure = ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
+            failure.idempotency_key = key
+            if failure.code == "idempotency_key_in_progress" and self.config.max_retries > 0:
+                now = time.monotonic()
+                running_until = running_until or now + IN_PROGRESS_MAX_SECONDS
+                if now >= running_until:
+                    raise failure
+                time.sleep(min(running_until - now, max(retry_after or 0.0, IN_PROGRESS_WAIT_SECONDS)))
                 continue
-            raise ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
-        raise ClawifiTransportError("request retry loop exited unexpectedly")
+            if retries_left <= 0 or not self._should_retry(method, idempotent or key is not None, response.status_code, retry_after):
+                raise failure
+            retries_left -= 1
+            if retry_after:
+                time.sleep(retry_after)
 
     def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.request("GET", path, params=params)
 
-    def post(self, path: str, *, json: dict[str, Any] | None = None, idempotent: bool = False) -> dict[str, Any]:
-        return self.request("POST", path, json=json, idempotent=idempotent)
+    def post(self, path: str, *, json: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
+        return self.request("POST", path, json=json, idempotent=idempotent, idempotency_key=idempotency_key)
 
     def _billable(self, operation: str, first: Any, kwargs: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         path, field = ESTIMATE_ROUTES[operation]
+        key = kwargs.pop("idempotency_key", None)
         body = {field: first, **kwargs}
         if not _dry_run_flag(dry_run):
-            return self.post(path, json=body, idempotent=True)
+            return self.post(path, json=body, idempotent=True, idempotency_key=key)
         self._require_dry_run()
         body["dry_run"] = True
         return _checked_dry_run(path, self.post(path, json=body, idempotent=True))
@@ -190,7 +215,8 @@ class Clawifi(_BaseClient):
 
     def schema_assist(self, **kwargs: Any) -> dict[str, Any]:
         _refuse_dry_run("schema_assist", kwargs)
-        return self.post("/schema/assist", json=kwargs, idempotent=True)
+        key = kwargs.pop("idempotency_key", None)
+        return self.post("/schema/assist", json=kwargs, idempotent=True, idempotency_key=key)
 
     def search_free(self, query: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return self._billable("search_free", query, kwargs, dry_run)
@@ -210,8 +236,8 @@ class Clawifi(_BaseClient):
     def crawl(self, seed_url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return self._billable("crawl", seed_url, kwargs, dry_run)
 
-    def create_job(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return self.post("/jobs", json={"operation": operation, "payload": payload})
+    def create_job(self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        return self.post("/jobs", json={"operation": operation, "payload": payload}, idempotent=True, idempotency_key=idempotency_key)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self.get(f"/jobs/{job_id}")
@@ -275,35 +301,47 @@ class AsyncClawifi(_BaseClient):
     async def __aexit__(self, *args: object) -> None:
         await self.aclose()
 
-    async def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False) -> dict[str, Any]:
-        attempts = self.config.max_retries + 1
-        for attempt in range(attempts):
+    async def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
+        key = self._idempotency_key(method, idempotent, idempotency_key)
+        headers = {"Idempotency-Key": key} if key else None
+        retries_left = self.config.max_retries
+        running_until: float | None = None
+        while True:
             try:
-                response = await self._client.request(method, self._url(path), json=json, params=params)
-            except httpx.HTTPError as exc:
-                raise ClawifiTransportError(str(exc)) from exc
-            if response.status_code < 400:
-                return _decode_response(response)
-            payload = _decode_response(response)
+                response = await self._client.request(method, self._url(path), json=json, params=params, headers=headers)
+                if response.status_code < 400:
+                    return _decode_response(response)
+                payload = _decode_response(response)
+            except (httpx.HTTPError, ClawifiTransportError) as exc:
+                raise ClawifiTransportError(str(exc), idempotency_key=key) from exc
             retry_after = parse_retry_after(response.headers.get("Retry-After"))
-            if attempt < attempts - 1 and self._should_retry(method, idempotent, response.status_code, retry_after):
-                if retry_after:
-                    await asyncio.sleep(retry_after)
+            failure = ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
+            failure.idempotency_key = key
+            if failure.code == "idempotency_key_in_progress" and self.config.max_retries > 0:
+                now = time.monotonic()
+                running_until = running_until or now + IN_PROGRESS_MAX_SECONDS
+                if now >= running_until:
+                    raise failure
+                await asyncio.sleep(min(running_until - now, max(retry_after or 0.0, IN_PROGRESS_WAIT_SECONDS)))
                 continue
-            raise ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
-        raise ClawifiTransportError("request retry loop exited unexpectedly")
+            if retries_left <= 0 or not self._should_retry(method, idempotent or key is not None, response.status_code, retry_after):
+                raise failure
+            retries_left -= 1
+            if retry_after:
+                await asyncio.sleep(retry_after)
 
     async def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("GET", path, params=params)
 
-    async def post(self, path: str, *, json: dict[str, Any] | None = None, idempotent: bool = False) -> dict[str, Any]:
-        return await self.request("POST", path, json=json, idempotent=idempotent)
+    async def post(self, path: str, *, json: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
+        return await self.request("POST", path, json=json, idempotent=idempotent, idempotency_key=idempotency_key)
 
     async def _billable(self, operation: str, first: Any, kwargs: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         path, field = ESTIMATE_ROUTES[operation]
+        key = kwargs.pop("idempotency_key", None)
         body = {field: first, **kwargs}
         if not _dry_run_flag(dry_run):
-            return await self.post(path, json=body, idempotent=True)
+            return await self.post(path, json=body, idempotent=True, idempotency_key=key)
         await self._require_dry_run()
         body["dry_run"] = True
         return _checked_dry_run(path, await self.post(path, json=body, idempotent=True))
@@ -339,7 +377,8 @@ class AsyncClawifi(_BaseClient):
 
     async def schema_assist(self, **kwargs: Any) -> dict[str, Any]:
         _refuse_dry_run("schema_assist", kwargs)
-        return await self.post("/schema/assist", json=kwargs, idempotent=True)
+        key = kwargs.pop("idempotency_key", None)
+        return await self.post("/schema/assist", json=kwargs, idempotent=True, idempotency_key=key)
 
     async def search_free(self, query: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return await self._billable("search_free", query, kwargs, dry_run)
@@ -359,8 +398,8 @@ class AsyncClawifi(_BaseClient):
     async def crawl(self, seed_url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return await self._billable("crawl", seed_url, kwargs, dry_run)
 
-    async def create_job(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self.post("/jobs", json={"operation": operation, "payload": payload})
+    async def create_job(self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        return await self.post("/jobs", json={"operation": operation, "payload": payload}, idempotent=True, idempotency_key=idempotency_key)
 
     async def get_job(self, job_id: str) -> dict[str, Any]:
         return await self.get(f"/jobs/{job_id}")

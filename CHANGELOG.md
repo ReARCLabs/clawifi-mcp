@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.8 (2026-12-26)
+
+A retried call is billed once, and a poll ends when the job or crawl has.
+
+- **One `Idempotency-Key` per call.** Every POST the client may repeat, `create_job` included, sends the same key with each attempt, so the API runs and bills it once and answers a repeat with the first answer. When the first attempt still runs there, the client waits for it, up to 2 minutes.
+- After a timeout, or any other failed call, `exc.idempotency_key` holds the key. The same call with `idempotency_key=` that key gets the first answer, if the call had finished.
+- `create_job` is retried like the other calls (`429` and `5xx`). It was not, because a repeat would have started a second job.
+- `poll_job` returns when a job is `interrupted`, and `poll_crawl` when a crawl is `credits_exhausted`. Both waited until their own timeout.
+- `server.json`, `gemini-extension.json` and the User-Agent strings: 0.4.8.
+
 ## 0.4.7 (2026-12-22)
 
 The hosted server needs an account for every call (Clawifi 1.20.8).

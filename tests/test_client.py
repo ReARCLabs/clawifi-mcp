@@ -482,3 +482,100 @@ def test_no_source_file_points_at_the_old_hosts():
 
     src = Path(__file__).resolve().parents[1] / "src" / "clawifi"
     assert [path.name for path in src.glob("*.py") if "qzz" in path.read_text()] == []
+
+
+def _keys(monkeypatch, answers):
+    """A client whose API gives the answers in turn, and the Idempotency-Key and body of each request it got."""
+    monkeypatch.setattr("clawifi.client.time.sleep", lambda _seconds: None)
+    sent: list[tuple[str | None, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append((request.headers.get("Idempotency-Key"), json.loads(request.content or b"{}")))
+        answer = answers[min(len(sent), len(answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return Clawifi(api_key="k", transport=httpx.MockTransport(handler)), sent
+
+
+def _in_progress():
+    return httpx.Response(409, headers={"Retry-After": "2"}, json={"error": {"code": "idempotency_key_in_progress", "message": "running"}})
+
+
+def test_every_attempt_of_a_call_carries_the_same_key_and_the_next_call_a_new_one(monkeypatch):
+    client, sent = _keys(monkeypatch, [httpx.Response(503, json={}), httpx.Response(200, json={"job_id": "j1"})])
+    assert client.create_job("fetch", {"url": "https://example.com"}) == {"job_id": "j1"}
+    client.fetch("https://example.com")
+    keys = [key for key, _ in sent]
+    assert keys[0] and keys[0] == keys[1] != keys[2]
+
+
+def test_a_read_sends_no_key(monkeypatch):
+    client, sent = _keys(monkeypatch, [httpx.Response(200, json={})])
+    client.get_job("j1")
+    assert sent[0][0] is None
+
+
+def test_a_retry_waits_for_the_attempt_that_still_runs(monkeypatch):
+    client, sent = _keys(monkeypatch, [httpx.Response(504, json={}), *[_in_progress()] * 5, httpx.Response(200, json={"success": True})])
+    assert client.fetch("https://example.com") == {"success": True}
+    assert len(sent) == 7 and len({key for key, _ in sent}) == 1
+
+
+def test_the_wait_for_a_running_attempt_ends_and_gives_the_key(monkeypatch):
+    client, sent = _keys(monkeypatch, [_in_progress()])
+    clock = iter(range(0, 1000, 50))
+    monkeypatch.setattr("clawifi.client.time.monotonic", lambda: float(next(clock)))
+    with pytest.raises(ClawifiAPIError) as raised:
+        client.fetch("https://example.com")
+    assert raised.value.code == "idempotency_key_in_progress" and raised.value.idempotency_key == sent[0][0]
+
+
+def test_a_timed_out_call_can_be_asked_again_with_its_key(monkeypatch):
+    client, sent = _keys(monkeypatch, [httpx.ReadTimeout("timed out"), httpx.Response(200, json={"success": True})])
+    with pytest.raises(ClawifiError) as raised:
+        client.fetch("https://example.com")
+    assert client.fetch("https://example.com", idempotency_key=raised.value.idempotency_key) == {"success": True}
+    assert sent[0][0] == sent[1][0] and sent[1][1] == {"url": "https://example.com"}
+
+
+@pytest.mark.asyncio
+async def test_the_async_client_keeps_one_key_and_waits_too(monkeypatch):
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("clawifi.client.asyncio.sleep", no_wait)
+    answers = [httpx.Response(503, json={}), _in_progress(), httpx.Response(200, json={"job_id": "j1"})]
+    keys: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get("Idempotency-Key"))
+        return answers[len(keys) - 1]
+
+    async with AsyncClawifi(api_key="k", transport=httpx.MockTransport(handler)) as client:
+        assert await client.create_job("fetch", {}) == {"job_id": "j1"}
+    assert len(keys) == 3 and keys[0] and len(set(keys)) == 1
+
+
+def test_polling_ends_on_an_interrupted_job_and_a_crawl_out_of_credits(monkeypatch):
+    client, _ = _keys(monkeypatch, [httpx.Response(200, json={"status": "interrupted"}), httpx.Response(200, json={"status": "credits_exhausted"})])
+    assert client.poll_job("j1", timeout_seconds=0)["status"] == "interrupted"
+    assert client.poll_crawl("c1", timeout_seconds=0)["status"] == "credits_exhausted"
+
+
+@pytest.mark.parametrize("call", [
+    lambda c, k: c.fetch("https://example.com", idempotency_key=k),
+    lambda c, k: c.scrape("https://example.com", idempotency_key=k),
+    lambda c, k: c.extract("https://example.com", idempotency_key=k),
+    lambda c, k: c.map("https://example.com", idempotency_key=k),
+    lambda c, k: c.crawl("https://example.com", idempotency_key=k),
+    lambda c, k: c.search_free("q", idempotency_key=k),
+    lambda c, k: c.search_content("q", idempotency_key=k),
+    lambda c, k: c.schema_assist(url="https://example.com", idempotency_key=k),
+    lambda c, k: c.create_job("fetch", {}, idempotency_key=k),
+])
+def test_every_method_sends_the_callers_key_as_the_header_and_not_in_the_body(monkeypatch, call):
+    client, sent = _keys(monkeypatch, [httpx.Response(200, json={})])
+    call(client, "key-1")
+    assert sent[0][0] == "key-1" and "idempotency_key" not in sent[0][1]

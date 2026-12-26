@@ -234,6 +234,8 @@ The `estimate` MCP tool does the same from an agent: `estimate(operation="fetch"
 
 A `429` raises `ClawifiAPIError` with `retry_after` (seconds, from the `Retry-After` header) and `limit_scope` (which limit was hit, from `details.limit_scope`). Retryable calls wait out a `Retry-After` of up to 10 seconds before retrying; a longer one is raised straight away.
 
+Every attempt of a call carries the same `Idempotency-Key`, so a retry is not billed twice. After a timeout the call may have run: `exc.idempotency_key` holds its key, and the same call with `idempotency_key=exc.idempotency_key` gets the first answer.
+
 ## MCP tools
 
 The tools of the local MCP server in this package (`python -m clawifi.mcp_server`). The hosted server lists the five tools under [Remote MCP](#remote-mcp).
