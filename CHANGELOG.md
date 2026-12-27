@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Texts only. No SDK, CLI or MCP behaviour change.
+
+- README, `GEMINI.md` and the skill: the hosted server (Clawifi 1.21.0) takes `find` and `questions` on `read`, and `detail` on all five tools.
+- The skill is the same file as clawifi.dev/agent-onboarding/skill.md again. It gains a plain HTTP call for clients without MCP and says that a PDF costs 2 credits for each started 50 pages.
+
 ## 0.4.8 (2026-12-26)
 
 A retried call is billed once, and a poll ends when the job or crawl has.

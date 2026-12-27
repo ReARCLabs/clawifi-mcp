@@ -25,10 +25,12 @@ Add `https://api.clawifi.dev/mcp` to your client. There is no key to copy: the c
 | Tool | What it does |
 | --- | --- |
 | `search` | Find pages on the web, ranked, with source URLs. `read_pages` also reads the top results, and `kind` searches papers or packages |
-| `read` | Read a page or PDF as clean Markdown, or only the passages that answer a `question` |
+| `read` | Read a page or PDF as clean Markdown, or up to 10 addresses at once. `question` returns only the passages that answer it, `questions` takes one for each address, and `find` counts an exact text on one page |
 | `map` | List a site's URLs from robots.txt, sitemaps and links |
 | `crawl` | Follow a site's links and return an excerpt of each page |
 | `extract` | Get named values from a page |
+
+`detail: "compact"` on any of the five leaves out repeated metadata. `find`, `questions` and `detail` are options of the hosted server; the Python SDK and the local server in this package ask a page a question with `query`.
 
 A client without a sign-in screen sends an API key instead. The tool names the server listed before December 2026 (`search_free`, `fetch_url` and others) still answer.
 
