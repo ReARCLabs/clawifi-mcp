@@ -19,6 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -48,4 +49,4 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-clawifi = ["py.typed"]
+clawifi = ["py.typed", "fixtures/sdk/*.json", "fixtures/sdk/operations/*.json"]

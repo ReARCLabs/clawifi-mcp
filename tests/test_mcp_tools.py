@@ -18,6 +18,8 @@ EXPECTED = {
     "extract": (True, False, True, True),
     "map_site": (True, False, True, True),
     "crawl": (False, False, False, True),
+    "start_crawl": (False, False, False, True),
+    "search_content": (True, False, True, True),
     "estimate": (True, False, True, True),
     "create_job": (False, False, False, True),
     "get_crawl": (True, False, True, False),
@@ -331,3 +333,107 @@ async def test_undeclared_arguments_are_refused_not_dropped(api, name, arguments
     with pytest.raises(ToolError, match="does not take"):
         await mcp_server.mcp.call_tool(name, arguments)
     assert api == []
+
+
+# --- answers that come late, fail or carry a warning --------------------------------------------------------------
+
+
+def _answers(monkeypatch, *answers):
+    """The tools against an API that gives these answers in turn; returns the requests it got."""
+    sent: list[httpx.Request] = []
+    monkeypatch.setattr("clawifi.client.time.sleep", lambda _seconds: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        answer = answers[min(len(sent), len(answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(mcp_server, "_client", lambda: Clawifi(api_key="k", api_base="http://api.test", transport=httpx.MockTransport(handler)))
+    return sent
+
+
+@pytest.mark.parametrize("call", [
+    lambda: mcp_server.fetch("https://example.com"),
+    lambda: mcp_server.scrape("https://example.com"),
+    lambda: mcp_server.search_free("q"),
+    lambda: mcp_server.search_content("q"),
+    lambda: mcp_server.extract("https://example.com"),
+    lambda: mcp_server.map_site("https://example.com"),
+    lambda: mcp_server.crawl("https://example.com"),
+    lambda: mcp_server.start_crawl("https://example.com"),
+    lambda: mcp_server.create_job("fetch", {"url": "https://example.com"}),
+])
+def test_a_timed_out_call_is_asked_once_more_with_the_same_key(monkeypatch, call):
+    sent = _answers(monkeypatch, httpx.ReadTimeout("timed out"), httpx.Response(200, json={"success": True}))
+    assert call() == {"success": True}
+    keys = [request.headers["Idempotency-Key"] for request in sent]
+    assert len(keys) == 2 and keys[0] == keys[1]
+    assert sent[0].content == sent[1].content
+
+
+def test_a_call_that_times_out_twice_says_it_may_have_been_charged_and_gives_the_key(monkeypatch):
+    sent = _answers(monkeypatch, httpx.ReadTimeout("timed out"))
+    with pytest.raises(ToolError) as raised:
+        mcp_server.crawl("https://example.com")
+    assert len(sent) == 2
+    assert "may have run and been charged" in str(raised.value)
+    assert sent[0].headers["Idempotency-Key"] in str(raised.value)
+    # the key works where the text says it goes
+    sent = _answers(monkeypatch, httpx.Response(200, json={"success": True}))
+    mcp_server.crawl("https://example.com", options={"idempotency_key": "key-1"})
+    assert sent[0].headers["Idempotency-Key"] == "key-1" and b"idempotency_key" not in sent[0].content
+
+
+def test_a_refused_connection_is_unreachable_and_not_called_charged(monkeypatch):
+    _answers(monkeypatch, httpx.ConnectError("refused"))
+    with pytest.raises(ToolError, match="unreachable: refused") as raised:
+        mcp_server.fetch("https://example.com")
+    assert "charged" not in str(raised.value)
+
+
+def test_a_gateway_page_keeps_its_status_and_the_key(monkeypatch):
+    sent = _answers(monkeypatch, httpx.Response(504, text="<html>504 Gateway Time-out</html>"))
+    with pytest.raises(ToolError, match="status 504") as raised:
+        mcp_server.fetch("https://example.com")
+    assert sent[0].headers["Idempotency-Key"] in str(raised.value)
+
+
+@pytest.mark.filterwarnings("ignore::clawifi.ClawifiIgnoredFieldsWarning")
+def test_an_option_the_api_does_not_know_is_named_in_the_answer(monkeypatch):
+    _answers(monkeypatch, httpx.Response(200, json={"success": True}, headers={"X-Clawifi-Ignored-Fields": "contentscope, querry"}))
+    assert mcp_server.scrape("https://example.com", options={"contentscope": "full", "querry": "x"})["ignored_fields"] == ["contentscope", "querry"]
+
+
+def test_fetch_gives_the_text_once_and_says_when_it_is_cut(monkeypatch):
+    page = {"success": True, "data": {"title": "T", "content_markdown": "m" * 60, "content_text": "t" * 60, "content_chars": 60}}
+    _answers(monkeypatch, httpx.Response(200, json=page))
+    whole = mcp_server.fetch("https://example.com")["data"]
+    assert whole == {"title": "T", "content_markdown": "m" * 60, "content_chars": 60}
+    cut = mcp_server.fetch("https://example.com", max_chars=10)["data"]
+    assert cut["content_markdown"] == "m" * 10 and cut["truncated"] is True and "10 of 60" in cut["truncated_note"]
+    _answers(monkeypatch, httpx.Response(200, json={"success": True, "data": {"content_text": "only text"}}))
+    assert mcp_server.fetch("https://example.com")["data"] == {"content_text": "only text"}
+    with pytest.raises(ToolError, match="max_chars"):
+        mcp_server.fetch("https://example.com", max_chars=0)
+
+
+@pytest.mark.asyncio
+async def test_start_crawl_gives_an_id_and_crawl_says_it_gives_none(api):
+    tools = {tool.name: tool for tool in await mcp_server.mcp.list_tools()}
+    assert "there is no crawl_id" in tools["crawl"].description and "crawl_id" in tools["start_crawl"].description
+    await mcp_server.mcp.call_tool("start_crawl", {"seed_url": "https://example.com", "max_pages": 30})
+    await mcp_server.mcp.call_tool("search_content", {"query": "q", "max_results": 3})
+    await mcp_server.mcp.call_tool("search_free", {"query": "q", "max_results": 3, "time_range": "week"})
+    assert api == [
+        ("POST", "/crawls", {"seed_url": "https://example.com", "max_pages": 30}),
+        ("POST", "/search/content", {"query": "q", "max_results": 3}),
+        ("POST", "/search/free", {"query": "q", "max_results": 3, "time_range": "week"}),
+    ]
+
+
+def test_the_server_names_its_own_version():
+    from clawifi import __version__
+
+    assert mcp_server.mcp._mcp_server.create_initialization_options().server_version == __version__

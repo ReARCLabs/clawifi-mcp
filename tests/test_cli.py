@@ -265,3 +265,127 @@ def test_signup_tells_the_api_it_came_from_the_cli(monkeypatch, capsys):
     # only slugs travel as the source: nothing from the account or the machine
     assert all(isinstance(v, str) and "@" not in v for v in sent["body"]["utm"].values())
     assert "Email verification is required" in capsys.readouterr().out
+
+
+# --- from sign-up to a key, and errors a person can read ----------------------------------------------------------
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """A local stub: answers[(method, path)] = (status, body); returns (base URL, answers, requests)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    answers, got = {}, []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            got.append((self.command, self.path, json.loads(body or b"{}")))
+            status, text = answers[(self.command, self.path)]
+            if status is None:  # hang up without an answer
+                self.close_connection = True
+                return
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        do_GET = do_POST = do_DELETE = _answer
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setenv("CLAWIFI_API_BASE", f"http://127.0.0.1:{httpd.server_port}")
+    yield answers, got
+    httpd.shutdown()
+    httpd.server_close()
+
+
+VERIFIED = json.dumps({"account": {"email": "a@example.com"}, "credits": {"available": 1000}, "session_token": "s1", "api_key": "clawifi_test_new"})
+
+
+def test_signup_names_the_next_command_and_that_command_gives_the_key(server, monkeypatch, capsys):
+    answers, got = server
+    answers[("POST", "/auth/signup")] = (200, json.dumps({"account": {"email": "a@example.com"}, "credits": {"available": 1000}, "requires_email_verification": True}))
+    answers[("POST", "/auth/verify-email")] = (200, VERIFIED)
+    prompts = []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: prompts.append(prompt) or "pw-secret-1")
+    cli.run(["signup", "--email", "a@example.com"])
+    output = capsys.readouterr().out
+    assert "clawifi verify-email --token" in output and "link in the mail" in output
+    with pytest.raises(SystemExit) as ended:
+        cli.run(["verify-email", "--token", "t" * 20])
+    assert ended.value.code == 0
+    output += capsys.readouterr().out
+    assert "export CLAWIFI_API_KEY=clawifi_test_new" in output and "pw-secret-1" not in output
+    assert got[0][2]["password"] == "pw-secret-1"
+    assert got[1][2] == {"token": "t" * 20, "password": "pw-secret-1"}
+    assert len(prompts) == 3  # chosen twice at sign-up, asked once at verification
+
+
+def test_verify_email_takes_the_password_as_an_option_too(server, monkeypatch):
+    answers, got = server
+    answers[("POST", "/auth/verify-email")] = (200, VERIFIED)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: pytest.fail("should not ask"))
+    with pytest.raises(SystemExit):
+        cli.run(["verify-email", "--token", "t" * 20, "--password", "pw-1"])
+    assert got[0][2]["password"] == "pw-1"
+
+
+def test_two_different_passwords_or_no_terminal_send_nothing(server, monkeypatch):
+    _, got = server
+    typed = iter(["one-password", "another-one"])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: next(typed))
+    with pytest.raises(SystemExit, match="do not match"):
+        cli.run(["signup", "--email", "a@example.com"])
+
+    def shown(prompt):
+        import warnings
+
+        warnings.warn("Can not control echo on the terminal.", cli.getpass.GetPassWarning, stacklevel=2)
+        pytest.fail("the password would have been shown")
+
+    monkeypatch.setattr(cli.getpass, "getpass", shown)
+    with pytest.raises(SystemExit, match="--password"):
+        cli.run(["login", "--email", "a@example.com"])
+    assert got == []
+
+
+def test_api_errors_are_a_sentence_and_a_refused_login_names_the_verification(server):
+    answers, _ = server
+    refused = {"detail": "Invalid email or password", "error": {"code": "http_error", "message": "Invalid email or password"}}
+    answers[("POST", "/auth/login")] = (401, json.dumps(refused))
+    with pytest.raises(SystemExit) as ended:
+        cli.run(["login", "--email", "a@example.com", "--password", "pw"])
+    text = str(ended.value.code)
+    assert text.startswith("Clawifi API error 401: Invalid email or password\n") and "verify-email" in text and "{" not in text
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (200, "<html>", "not JSON"),
+    (502, "<html>Bad gateway</html>", "error 502: the answer was not JSON"),
+    (None, "", "No full answer"),
+])
+def test_a_broken_answer_is_a_message_and_not_a_traceback(server, status, body, expected):
+    answers, _ = server
+    answers[("GET", "/billing/plans")] = (status, body)
+    with pytest.raises(SystemExit, match=expected):
+        cli.run(["credits"])
+
+
+def test_a_delete_without_a_body_is_a_success(server, monkeypatch, capsys):
+    answers, _ = server
+    answers[("DELETE", "/monitors/m1")] = (204, "")
+    monkeypatch.setenv("CLAWIFI_API_KEY", "k")
+    with pytest.raises(SystemExit) as ended:
+        cli.run(["monitors", "delete", "m1"])
+    assert ended.value.code == 0 and "Monitor result: ok" in capsys.readouterr().out
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as ended:
+        cli.run(["--version"])
+    assert ended.value.code == 0 and capsys.readouterr().out == f"clawifi {cli.CLI_VERSION}\n"

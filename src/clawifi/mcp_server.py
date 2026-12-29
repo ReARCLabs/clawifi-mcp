@@ -3,13 +3,15 @@ from __future__ import annotations
 import os
 from typing import Annotated, Any, Callable
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from clawifi.client import ESTIMATE_ROUTES, Clawifi
-from clawifi.errors import ClawifiAPIError, ClawifiError, ClawifiTransportError, redact
+from clawifi import __version__
+from clawifi.client import ESTIMATE_ROUTES, RECONNECT_ERRORS, Clawifi
+from clawifi.errors import ClawifiAPIError, ClawifiConfigError, ClawifiError, ClawifiTransportError, redact
 
 class _StrictFastMCP(FastMCP):
     """FastMCP that refuses arguments a tool does not declare. FastMCP drops them, so {"kwargs": {"dry_run": true}}
@@ -26,6 +28,7 @@ class _StrictFastMCP(FastMCP):
 
 
 mcp = _StrictFastMCP("clawifi")
+mcp._mcp_server.version = __version__  # else initialize names the version of the mcp library
 
 # Reads of the open web: they change nothing, and repeating one gives the same answer (they are still billed,
 # like the hosted server's fetch_url, scrape_url, search_free and map_site, which carry the same hints).
@@ -56,13 +59,36 @@ def _call(fn: Callable[[Clawifi], dict[str, Any]]) -> dict[str, Any]:
     """Run fn with a fresh client; Clawifi errors become tool errors whose text never carries a key."""
     try:
         with _client() as client:
-            return fn(client)
+            result = fn(client)
+            ignored = getattr(client, "_ignored_fields", None)
+            return {**result, "ignored_fields": ignored} if ignored else result
+    except ClawifiConfigError:
+        raise
     except ClawifiAPIError as exc:
         raise ToolError(_api_error_text(exc)) from exc
     except ClawifiTransportError as exc:
-        raise ToolError(redact(f"Clawifi API unreachable: {exc}")) from exc
+        raise ToolError(_transport_error_text(exc)) from exc
     except ClawifiError as exc:
         raise ToolError(redact(exc)) from exc
+
+
+def _never_sent(exc: ClawifiTransportError) -> bool:
+    return isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError))
+
+
+def _paid(run: Callable[..., dict[str, Any]], body: dict[str, Any]) -> dict[str, Any]:
+    """_call for a billable call, run(client, **body). When no answer came in time it is asked once more with the same
+    Idempotency-Key: the API then gives the first call's answer, or waits for it, and does not bill again."""
+
+    def ask(client: Clawifi) -> dict[str, Any]:
+        try:
+            return run(client, **body)
+        except ClawifiTransportError as exc:
+            if exc.idempotency_key is None or _never_sent(exc) or isinstance(exc.__cause__, RECONNECT_ERRORS):
+                raise  # a lost connection was already tried again by the client
+            return run(client, **{**body, "idempotency_key": exc.idempotency_key})
+
+    return _call(ask)
 
 
 def _body(first: tuple[str, Any], dry_run: Any, options: dict[str, Any] | None, **fields: Any) -> dict[str, Any]:
@@ -84,6 +110,24 @@ def _question(query: str | None, top_k: int) -> dict[str, Any]:
 
 CONTENT_SCOPES = ("main", "full")
 RENDER_MODES = ("never", "auto", "always")
+FETCH_MAX_CHARS = 50_000
+
+
+def _one_text(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """The answer with the page text once (Markdown and plain text say the same) and at most max_chars long."""
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return result
+    data = dict(data)
+    if data.get("content_markdown") and data.get("content_text"):
+        del data["content_text"]
+    for name in ("content_markdown", "content_text"):
+        text = data.get(name)
+        if isinstance(text, str) and len(text) > max_chars:
+            data[name] = text[:max_chars]
+            data["truncated"] = True
+            data["truncated_note"] = f"{name} is cut to {max_chars} of {len(text)} characters: raise max_chars, or pass query for the passages that answer it"
+    return {**result, "data": data}
 
 
 @mcp.tool(title="Fetch a URL", annotations=WEB_READ)
@@ -94,14 +138,17 @@ def fetch(
     timeout_seconds: int = 15,
     content_scope: str = "main",
     render: str = "never",
+    max_chars: int = FETCH_MAX_CHARS,
     options: Options = None,
     dry_run: DryRun = None,
 ) -> dict[str, Any]:
-    """Fetch one URL (page or PDF) as Markdown. query returns only the top_k passages that answer it. content_scope="full" returns the whole page text. render="auto" opens the browser only for a JavaScript shell (up to 3 credits). Returns data.title, content_markdown, content_text, page_text_chars, content_chars, scope_used, language and content_status; fields: https://clawifi.dev/docs/fetch"""
+    """Fetch one URL (page or PDF) as Markdown. query returns only the top_k passages that answer it. content_scope="full" returns the whole page text. render="auto" opens the browser only for a JavaScript shell (up to 3 credits). Returns data.title, content_markdown (content_text only when there is no Markdown), page_text_chars, content_chars, scope_used, language and content_status. Text over max_chars is cut, with truncated: true; fields: https://clawifi.dev/docs/fetch"""
     if content_scope not in CONTENT_SCOPES:
         raise ToolError('content_scope must be "main" or "full"')
     if render not in RENDER_MODES:
         raise ToolError('render must be "never", "auto" or "always"')
+    if max_chars < 1:
+        raise ToolError("max_chars must be 1 or more")
     # Both have a default that is not sent, so _body alone would let options smuggle a second value in (and
     # options.render="always" would turn a 1-credit fetch into a 3-credit one): refuse them in options outright.
     for key in ("content_scope", "render"):
@@ -114,7 +161,7 @@ def fetch(
         render=render if render != "never" else None,
         **_question(query, top_k),
     )
-    return _call(lambda client: client.fetch(url, **body))
+    return _one_text(_paid(lambda client, **fields: client.fetch(url, **fields), body), max_chars)
 
 
 @mcp.tool(title="Scrape a URL", annotations=WEB_READ)
@@ -136,14 +183,27 @@ def scrape(
         ("url", url), dry_run, options, formats=formats, mode=mode, timeout_seconds=timeout_seconds,
         wait_for_selector=wait_for_selector, target_selector=target_selector, **_question(query, top_k),
     )
-    return _call(lambda client: client.scrape(url, **body))
+    return _paid(lambda client, **fields: client.scrape(url, **fields), body)
 
 
 @mcp.tool(title="Free web search", annotations=WEB_READ)
-def search_free(query: str, options: Options = None, dry_run: DryRun = None) -> dict[str, Any]:
-    """Search the web and return ranked results: url, title, snippet, rank, provider, and published_at/modified_at when the engine gives a date. No page text; read a result with fetch. An identical search within 60 s returns cache_hit: true for 0 credits. Fields: https://clawifi.dev/docs/search"""
-    body = _body(("query", query), dry_run, options)
-    return _call(lambda client: client.search_free(query, **body))
+def search_free(
+    query: str,
+    max_results: int | None = None,
+    time_range: str | None = None,
+    options: Options = None,
+    dry_run: DryRun = None,
+) -> dict[str, Any]:
+    """Search the web and return ranked results: url, title, snippet, rank, provider, and published_at/modified_at when the engine gives a date. No page text; read a result with fetch. time_range is day, week, month or year. An identical search within 60 s returns cache_hit: true for 0 credits. Fields: https://clawifi.dev/docs/search"""
+    body = _body(("query", query), dry_run, options, max_results=max_results, time_range=time_range)
+    return _paid(lambda client, **fields: client.search_free(query, **fields), body)
+
+
+@mcp.tool(title="Search and read the results", annotations=WEB_READ)
+def search_content(query: str, max_results: int = 5, options: Options = None, dry_run: DryRun = None) -> dict[str, Any]:
+    """Search the web and read the pages found, in one call. Costs 1 credit plus 1 for each page read (3 when the page needed a browser): use the estimate tool first to price it. Fields: https://clawifi.dev/docs/api/post-search-content"""
+    body = _body(("query", query), dry_run, options, max_results=max_results)
+    return _paid(lambda client, **fields: client.search_content(query, **fields), body)
 
 
 @mcp.tool(title="Extract structured data", annotations=WEB_READ)
@@ -157,7 +217,7 @@ def extract(
 ) -> dict[str, Any]:
     """Extract structured data from a URL, with an extraction schema or a preset (or neither, for the defaults)."""
     body = _body(("url", url), dry_run, options, schema=extraction_schema, preset=preset, timeout_seconds=timeout_seconds)
-    return _call(lambda client: client.extract(url, **body))
+    return _paid(lambda client, **fields: client.extract(url, **fields), body)
 
 
 @mcp.tool(title="Map a site's URLs", annotations=WEB_READ)
@@ -172,10 +232,10 @@ def map_site(
 ) -> dict[str, Any]:
     """Map a site's discoverable URLs starting from a seed URL. search ranks them by relevance to a phrase."""
     body = _body(("url", url), dry_run, options, search=search, max_urls=max_urls, same_domain_only=same_domain_only, timeout_seconds=timeout_seconds)
-    return _call(lambda client: client.map(url, **body))
+    return _paid(lambda client, **fields: client.map(url, **fields), body)
 
 
-@mcp.tool(title="Start a crawl", annotations=WEB_START)
+@mcp.tool(title="Crawl a site", annotations=WEB_START)
 def crawl(
     seed_url: str,
     max_pages: int | None = None,
@@ -186,13 +246,33 @@ def crawl(
     options: Options = None,
     dry_run: DryRun = None,
 ) -> dict[str, Any]:
-    """Start an asynchronous crawl from a seed URL. Returns a crawl_id to poll. Each page is billed; use the
-    estimate tool first to price it."""
+    """Crawl from a seed URL and answer with the pages, in the same call: there is no crawl_id. Use it for a few pages
+    and start_crawl for more. Each page is billed; use the estimate tool first to price it."""
     body = _body(
         ("seed_url", seed_url), dry_run, options, max_pages=max_pages, max_depth=max_depth, same_domain_only=same_domain_only,
         include_patterns=include_patterns, exclude_patterns=exclude_patterns,
     )
-    return _call(lambda client: client.crawl(seed_url, **body))
+    return _paid(lambda client, **fields: client.crawl(seed_url, **fields), body)
+
+
+@mcp.tool(title="Start a background crawl", annotations=WEB_START)
+def start_crawl(
+    seed_url: str,
+    max_pages: int | None = None,
+    max_depth: int | None = None,
+    same_domain_only: bool | None = None,
+    include_patterns: list[str] | None = None,
+    exclude_patterns: list[str] | None = None,
+    options: Options = None,
+    dry_run: DryRun = None,
+) -> dict[str, Any]:
+    """Start a crawl in the background and return its crawl_id at once; get_crawl reads its status and pages. Each page
+    is billed; use the estimate tool first (operation crawl) to price it."""
+    body = _body(
+        ("seed_url", seed_url), dry_run, options, max_pages=max_pages, max_depth=max_depth, same_domain_only=same_domain_only,
+        include_patterns=include_patterns, exclude_patterns=exclude_patterns,
+    )
+    return _paid(lambda client, **fields: client.start_crawl(seed_url, **fields), body)
 
 
 @mcp.tool(title="Estimate credits", annotations=ESTIMATE)
@@ -211,6 +291,19 @@ def estimate(operation: str, args: dict[str, Any] | None = None) -> dict[str, An
     return _call(lambda client: client.estimate(operation, **fields))
 
 
+def _transport_error_text(exc: ClawifiTransportError) -> str:
+    if _never_sent(exc) or exc.idempotency_key is None:
+        return redact(f"Clawifi API unreachable: {exc}")
+    return redact(f"No usable answer from the Clawifi API: {exc}. {_may_have_run(exc.idempotency_key)}")
+
+
+def _may_have_run(key: str) -> str:
+    return (
+        "The call may have run and been charged. Within 24 hours the same call with this Idempotency-Key gets its "
+        f"answer without a second charge (options.idempotency_key where the tool has options): {key}"
+    )
+
+
 def _api_error_text(exc: ClawifiAPIError) -> str:
     parts = [str(exc)]
     if exc.status_code is not None:
@@ -219,12 +312,16 @@ def _api_error_text(exc: ClawifiAPIError) -> str:
         parts.append(f"code {exc.code}")
     if exc.request_id:
         parts.append(f"request_id {exc.request_id}")
+    # a gateway's own 5xx page has no code: the API behind it may still have finished the call
+    unanswered = exc.code == "idempotency_key_in_progress" or (exc.code is None and (exc.status_code or 0) >= 500)
+    if unanswered and exc.idempotency_key:
+        parts.append(_may_have_run(exc.idempotency_key))
     return redact("; ".join(parts))
 
 
 @mcp.tool(title="Get crawl status", annotations=ACCOUNT_READ)
 def get_crawl(crawl_id: str) -> dict[str, Any]:
-    """Get the current status and results of a crawl."""
+    """Get the status of a crawl that start_crawl started, and the pages read so far."""
     return _call(lambda client: client.get_crawl(crawl_id))
 
 
@@ -233,7 +330,7 @@ def create_job(operation: str, payload: dict[str, Any], dry_run: DryRun = None) 
     """Create an asynchronous job for a billable operation. Returns a job_id to poll."""
     if dry_run is not None or "dry_run" in payload:
         raise ToolError(NO_DRY_RUN)
-    return _call(lambda client: client.create_job(operation, payload))
+    return _paid(lambda client, **fields: client.create_job(operation, payload, **fields), {})
 
 
 @mcp.tool(title="Get job status", annotations=ACCOUNT_READ)
@@ -250,7 +347,8 @@ def account() -> dict[str, Any]:
 
 @mcp.tool(title="Credit usage", annotations=ACCOUNT_READ)
 def credits() -> dict[str, Any]:
-    """Get the authenticated account's credit usage and remaining balance."""
+    """Get the authenticated account's credits: balance (what can be spent now) and monthly_credit_used. total_events
+    and total_units count recorded calls, not credits."""
     return _call(lambda client: client.credits())
 
 

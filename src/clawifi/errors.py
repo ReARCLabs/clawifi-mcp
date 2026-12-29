@@ -21,6 +21,14 @@ class ClawifiError(Exception):
         super().__init__(redact(message), *args)
 
 
+class ClawifiConfigError(ClawifiError, ValueError):
+    """Raised before anything is sent when the client's own settings, such as the API key, cannot be used."""
+
+
+class ClawifiIgnoredFieldsWarning(UserWarning):
+    """The API did not know some fields of a request (a misspelled option) and answered as if they were not there."""
+
+
 class ClawifiTransportError(ClawifiError):
     """Raised when the HTTP transport fails before Clawifi returns an error payload.
 
@@ -83,7 +91,9 @@ class ClawifiAPIError(ClawifiError):
     ) -> "ClawifiAPIError":
         error = payload.get("error") if isinstance(payload, dict) else None
         if not isinstance(error, dict):
-            return cls("Clawifi API request failed", status_code=status_code, request_id=request_id, response=payload, retry_after=retry_after)
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            reason = f": {detail}" if isinstance(detail, str) and detail else ""
+            return cls(f"Clawifi API request failed (HTTP {status_code}){reason}", status_code=status_code, request_id=request_id, response=payload, retry_after=retry_after)
         details = error.get("details") if isinstance(error.get("details"), dict) else {}
         error_request_id = error.get("request_id") or details.get("request_id") or request_id
         return cls(

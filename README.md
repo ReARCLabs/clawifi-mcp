@@ -16,7 +16,7 @@ Official Python SDK, CLI, and MCP server for [Clawifi](https://clawifi.dev/?utm_
 
 Ranked #1 of 102 web search APIs by Overall score in [Datacircle's final benchmark](https://github.com/waynehamadi/gtm-api-benchmarks), as of 16 December 2026 (Clawifi tested on all 98 searches on 1 December 2026). Datacircle has since closed; its published results stay on GitHub.
 
-This package is a thin client over the hosted Clawifi API (hosted API version 1.20.8 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
+This package is a thin client over the hosted Clawifi API (hosted API version 1.24.0 at time of release); the Clawifi server is not included. Docs, pricing and status: [clawifi.dev/docs](https://clawifi.dev/docs) · [clawifi.dev/pricing](https://clawifi.dev/pricing) · [clawifi.dev/status](https://clawifi.dev/status) · [clawifi.dev/security](https://clawifi.dev/security).
 
 ## Hosted web search MCP server
 
@@ -30,7 +30,7 @@ Add `https://api.clawifi.dev/mcp` to your client. There is no key to copy: the c
 | `crawl` | Follow a site's links and return an excerpt of each page |
 | `extract` | Get named values from a page |
 
-`detail: "compact"` on any of the five leaves out repeated metadata. `find`, `questions` and `detail` are options of the hosted server; the Python SDK and the local server in this package ask a page a question with `query`.
+`detail: "compact"` on any of the five leaves out repeated metadata. `detail` is an option of the hosted server only. The Python SDK takes the API's own fields: `client.fetch(url, query=...)` asks a page a question, `client.fetch(url, find=...)` counts a text and `client.fetch_batch(urls, questions=[...])` asks each page its own. The local server in this package asks with `query`, and takes other fields in `options`.
 
 A client without a sign-in screen sends an API key instead. The tool names the server listed before December 2026 (`search_free`, `fetch_url` and others) still answer.
 
@@ -99,10 +99,16 @@ pip install clawifi
 ## Get an API key
 
 ```bash
-clawifi signup --email you@example.com --password "a strong password"
+clawifi signup --email you@example.com
 ```
 
-This creates an account, grants 1,000 free credits, and prints an API key. Export it:
+This asks for a password, creates an account with 1,000 free credits and sends you a mail. Open the link in it: the site asks for the same password and shows your API key. Or stay in the terminal, with the part after `token=` in that link:
+
+```bash
+clawifi verify-email --token TOKEN
+```
+
+It asks for the password you chose at sign-up, confirms the address and prints the API key. In a script, both commands take `--password`; a password given that way stays in the shell history. Export the key:
 
 ```bash
 export CLAWIFI_API_KEY="clawifi_live_..."
@@ -151,9 +157,11 @@ clawifi-mcp
 
 reading `CLAWIFI_API_KEY` from the environment. `clawifi mcp config` prints a minimal config for it. Every tool carries a title and the MCP hints `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`; none is destructive.
 
-The billable tools (`fetch`, `scrape`, `extract`, `map_site`, `crawl`, `search_free`) take their common options as parameters and any other API field in `options`, which is merged into the request body. They refuse `dry_run`: use the `estimate` tool to price a call. Arguments a tool does not declare are refused rather than ignored.
+The billable tools (`fetch`, `scrape`, `extract`, `map_site`, `crawl`, `start_crawl`, `search_free`, `search_content`) take their common options as parameters and any other API field in `options`, which is merged into the request body. They refuse `dry_run`: use the `estimate` tool to price a call. Arguments a tool does not declare are refused rather than ignored, and a field in `options` that the API does not know is named in the answer's `ignored_fields`.
 
-`fetch` takes `content_scope` (`"main"`, the default, or `"full"` for the whole page text with scripts and styles removed) and `render` (`"never"`, the default; `"auto"` opens the browser only for a JavaScript shell; `"always"` reads in the browser). A browser render costs 3 credits instead of 1, and `estimate("fetch", {"url": ..., "render": "auto"})` quotes the range first. Any other value is refused and nothing is sent; both are sent only when they differ from the default. Each tool's description names the fields it returns (see [Response fields](#response-fields)).
+When the API does not answer in time, a billable tool asks once more with the same `Idempotency-Key`, which gets the first call's answer without a second charge. If that fails too, the error says that the call may have been charged and gives the key.
+
+`fetch` takes `content_scope` (`"main"`, the default, or `"full"` for the whole page text with scripts and styles removed) and `render` (`"never"`, the default; `"auto"` opens the browser only for a JavaScript shell; `"always"` reads in the browser). A browser render costs 3 credits instead of 1, and `estimate("fetch", {"url": ..., "render": "auto"})` quotes the range first. Any other value is refused and nothing is sent; both are sent only when they differ from the default. The page text comes back once, as Markdown, and is cut at `max_chars` (50,000 by default) with `truncated: true`. Each tool's description names the fields it returns (see [Response fields](#response-fields)).
 
 ## Remote MCP
 
@@ -174,7 +182,7 @@ Calls are charged per operation (a plain fetch is 1 credit, a browser render 3, 
 clawifi credits
 ```
 
-The `credits` MCP tool and `client.credits()` show your own usage and balance instead.
+The `credits` MCP tool and `client.credits()` show your own account instead: `balance` is what you can spend now and `monthly_credit_used` what you spent this month. `total_events` and `total_units` count recorded calls, not credits.
 
 To pay through AWS, Clawifi is on AWS Marketplace as [pay as you go](https://aws.amazon.com/marketplace/pp/prodview-7fblif63ikqxw) with no monthly fee, as [monthly or yearly plans](https://aws.amazon.com/marketplace/pp/prodview-klji7ngvoblvs), and as the [MCP server listing](https://aws.amazon.com/marketplace/pp/prodview-d55vn25l2dlva) with the same plans.
 
@@ -202,6 +210,19 @@ Responses are returned as the API sends them, so fields such as `published_at`, 
 page = client.fetch("https://example.com/pricing", content_scope="full")   # the whole page text
 page = client.fetch("https://app.example.com", render="auto")             # browser only for a JavaScript shell
 ```
+
+A field the API does not know, such as a misspelled option, is ignored there; the client then warns with `ClawifiIgnoredFieldsWarning`.
+
+`crawl` answers with the pages in the same call. For more than a few pages, crawl in the background:
+
+```python
+run = client.start_crawl("https://example.com", max_pages=50)
+done = client.poll_crawl(run["crawl_id"], interval_seconds=2, timeout_seconds=600)
+```
+
+`stop_crawl`, `resume_crawl` and `delete_crawl` take the same `crawl_id`. `search_papers(query)` searches academic papers.
+
+To test your own code without a network, pass `transport=clawifi.testing.fixture_transport()` to a client: it answers from fixtures that ship with the package.
 
 ### Response fields
 
@@ -232,7 +253,11 @@ client.crawl("https://example.com", max_pages=50, dry_run=True)
 
 The `estimate` MCP tool does the same from an agent: `estimate(operation="fetch", args={"url": "https://example.com"})`.
 
-### Rate limits
+### Time limits and retries
+
+The client waits as long as a call can take: 130 seconds for one page or a map, 240 for `crawl`, `search_content` and `fetch_batch`, 30 for the rest. A call with `timeout_seconds` gets at least 10 seconds more than that. Set your own limit with `Clawifi(timeout=...)` or `CLAWIFI_TIMEOUT` (seconds); only a call's `timeout_seconds` raises it.
+
+A `429`, a `5xx` (a gateway's HTML page too) and a lost connection are tried again, twice by default (`max_retries` or `CLAWIFI_MAX_RETRIES`), after about 0.5 and then 1 second or the server's `Retry-After`. A timeout is not, because the call may still be running.
 
 A `429` raises `ClawifiAPIError` with `retry_after` (seconds, from the `Retry-After` header) and `limit_scope` (which limit was hit, from `details.limit_scope`). Retryable calls wait out a `Retry-After` of up to 10 seconds before retrying; a longer one is raised straight away.
 
@@ -247,15 +272,17 @@ The tools of the local MCP server in this package (`python -m clawifi.mcp_server
 | `fetch` | Fetch one URL (page or PDF) as Markdown. With `query`, only the passages that answer it; `content_scope="full"` for the whole page text; `render="auto"` opens the browser only for a JavaScript shell. |
 | `scrape` | Scrape a URL with source-aware routing and return structured content. With `query`, only the passages that answer it. |
 | `search_free` | Search the web and return ranked results (`url`, `title`, `snippet`, `rank`, `provider`, dates when the engine gives them). An identical search within 60 s is a `cache_hit` for 0 credits. |
+| `search_content` | Search the web and read the pages found, in one call: 1 credit plus 1 for each page read (3 in a browser). |
 | `extract` | Extract structured data from a URL. |
 | `map_site` | Map a site's discoverable URLs starting from a seed URL. |
-| `crawl` | Start an asynchronous crawl from a seed URL; returns a `crawl_id` to poll. |
+| `crawl` | Crawl from a seed URL and answer with the pages in the same call; for a few pages. |
+| `start_crawl` | Start a crawl in the background; returns a `crawl_id` for `get_crawl`. |
 | `estimate` | Price a `fetch`, `scrape`, `extract`, `map`, `crawl`, `search_free` or `search_content` call without running it or charging for it (hosted API 1.7.0+). |
-| `get_crawl` | Get the current status and results of a crawl. |
+| `get_crawl` | Get the status of a background crawl and the pages read so far. |
 | `create_job` | Create an asynchronous job for a billable operation; returns a `job_id` to poll. |
 | `get_job` | Get the current status and results of a job. |
 | `account` | Get the authenticated account's profile and plan. |
-| `credits` | Get the authenticated account's credit usage and remaining balance. |
+| `credits` | Get the authenticated account's balance and the credits used this month. |
 | `list_history` | List past requests for the authenticated account. |
 | `list_monitors` | List configured Evidence Monitor checks for the authenticated account. |
 

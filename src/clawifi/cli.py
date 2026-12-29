@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import http.client
 import json
 import os
 import urllib.error
 import urllib.request
+import warnings
 
 from clawifi.mcp_setup import WRITABLE_CLIENTS, run_init
 
 
 DEFAULT_API_BASE = "https://api.clawifi.dev"
 CLI_VERSION = "0.4.8"
+PASSWORD_HELP = "Asked for, without showing it, when left out: a password on the command line stays in the shell history."
 # A sign-up from this CLI tells the API where it came from (the API keeps it with the new account, as it does for a
 # website sign-up that arrived through a campaign link). Slugs only: no email, machine or user data.
 SIGNUP_SOURCE = {"utm_source": "cli", "utm_medium": "cli", "utm_content": f"clawifi-{CLI_VERSION}"}
@@ -19,19 +23,21 @@ SIGNUP_SOURCE = {"utm_source": "cli", "utm_medium": "cli", "utm_content": f"claw
 def run(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="clawifi", description="Clawifi cloud CLI for agent internet reach.")
     parser.add_argument("--api-base", default=os.getenv("CLAWIFI_API_BASE", DEFAULT_API_BASE))
+    parser.add_argument("--version", action="version", version=f"clawifi {CLI_VERSION}")
     subcommands = parser.add_subparsers(dest="command", required=True)
 
-    signup = subcommands.add_parser("signup", help="Create a Clawifi account and first API key.")
+    signup = subcommands.add_parser("signup", help="Create a Clawifi account. verify-email then gives the first API key.")
     signup.add_argument("--email", required=True)
-    signup.add_argument("--password", required=True)
+    signup.add_argument("--password", help=PASSWORD_HELP)
     signup.add_argument("--display-name")
 
     login = subcommands.add_parser("login", help="Create an account session token.")
     login.add_argument("--email", required=True)
-    login.add_argument("--password", required=True)
+    login.add_argument("--password", help=PASSWORD_HELP)
 
-    verify = subcommands.add_parser("verify-email", help="Verify your Clawifi email token and create an API key.")
-    verify.add_argument("--token", required=True)
+    verify = subcommands.add_parser("verify-email", help="Confirm your email address with the token from the mail and print your API key.")
+    verify.add_argument("--token", required=True, help="The part after token= in the link of the verification mail.")
+    verify.add_argument("--password", help=f"The password chosen at sign-up. {PASSWORD_HELP}")
 
     quicktest = subcommands.add_parser("quicktest", help="Verify your API key against the Clawifi API.")
     quicktest.add_argument("--url", default="https://example.com")
@@ -142,7 +148,7 @@ def run(argv: list[str] | None = None) -> None:
             f"{api_base}/auth/signup",
             json_body={
                 "email": args.email,
-                "password": args.password,
+                "password": args.password or _ask_password("Choose a password (8 characters or more): ", again=True),
                 "display_name": args.display_name,
                 "utm": SIGNUP_SOURCE,
             },
@@ -152,13 +158,19 @@ def run(argv: list[str] | None = None) -> None:
         print(f"Credits: {payload['credits']['available']}")
         if payload.get("requires_email_verification"):
             print("Email verification is required before an API key is issued.")
+            print("Open the link in the mail we sent you, or run this with the token= part of that link:")
+            print("  clawifi verify-email --token TOKEN")
+            print("It asks for the password you just chose and prints your API key.")
             return
         print("Set this key in your agent runtime:")
         print(f"export CLAWIFI_API_KEY={payload['api_key']}")
         raise SystemExit(0)
 
     if args.command == "verify-email":
-        payload = _request("POST", f"{api_base}/auth/verify-email", json_body={"token": args.token})
+        payload = _request("POST", f"{api_base}/auth/verify-email", json_body={
+            "token": args.token,
+            "password": args.password or _ask_password("Password chosen at sign-up: "),
+        })
         print("Clawifi email verified.")
         print(f"Email: {payload['account']['email']}")
         print(f"Credits: {payload['credits']['available']}")
@@ -167,11 +179,16 @@ def run(argv: list[str] | None = None) -> None:
         raise SystemExit(0)
 
     if args.command == "login":
-        payload = _request(
-            "POST",
-            f"{api_base}/auth/login",
-            json_body={"email": args.email, "password": args.password},
-        )
+        try:
+            payload = _request(
+                "POST",
+                f"{api_base}/auth/login",
+                json_body={"email": args.email, "password": args.password or _ask_password("Password: ")},
+            )
+        except _ApiExit as exc:
+            if exc.status != 401:
+                raise
+            raise SystemExit(f"{exc}\nA new account can log in once its email is verified: see `clawifi verify-email --help`.") from exc
         print("Clawifi session created.")
         print(f"Session expires: {payload['session_expires_at']}")
         print(f"export CLAWIFI_SESSION_TOKEN={payload['session_token']}")
@@ -347,8 +364,46 @@ def run(argv: list[str] | None = None) -> None:
 def _required_api_key() -> str:
     api_key = os.getenv("CLAWIFI_API_KEY", "").strip()
     if not api_key:
-        raise SystemExit("CLAWIFI_API_KEY is required. Run `clawifi signup --email you@example.com --password ...` first.")
+        raise SystemExit("CLAWIFI_API_KEY is required. Run `clawifi signup --email you@example.com` first, or make a key at https://clawifi.dev/account.")
     return api_key
+
+
+class _ApiExit(SystemExit):
+    """Ends the command with the API's message; status is the HTTP status it came with."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _ask_password(prompt: str, *, again: bool = False) -> str:
+    """Read a password from the terminal without showing it."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)  # no terminal: getpass would show what is typed
+            password = getpass.getpass(prompt)
+            if again and getpass.getpass("The same password again: ") != password:
+                raise SystemExit("The passwords do not match. Nothing was sent.")
+    except (getpass.GetPassWarning, EOFError) as exc:
+        raise SystemExit("There is no terminal to ask for the password in. Give it with --password.") from exc
+    if not password:
+        raise SystemExit("A password is needed. Nothing was sent.")
+    return password
+
+
+def _error_message(body: str) -> str:
+    """The API's own sentence; a gateway's HTML page says nothing a person can use."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return "the answer was not JSON; try again in a moment"
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+        message = message or payload.get("detail")
+        if isinstance(message, str) and message:
+            return message
+    return json.dumps(payload)
 
 
 def _request(method: str, url: str, *, json_body: dict | None = None, token: str | None = None) -> dict:
@@ -359,12 +414,17 @@ def _request(method: str, url: str, *, json_body: dict | None = None, token: str
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
+            answer = response.read().decode("utf-8")
+            return json.loads(answer) if answer.strip() else {}  # a DELETE that worked has no body
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"Clawifi API error {exc.code}: {detail}") from exc
+        raise _ApiExit(f"Clawifi API error {exc.code}: {_error_message(detail)}", exc.code) from exc
     except urllib.error.URLError as exc:
         raise SystemExit(f"Clawifi API unreachable: {exc.reason}") from exc
+    except ValueError as exc:
+        raise SystemExit("Clawifi answered with something that is not JSON. Check --api-base and try again.") from exc
+    except (OSError, http.client.HTTPException) as exc:  # the connection dropped or timed out while it answered
+        raise SystemExit(f"No full answer from the Clawifi API: {exc or type(exc).__name__}. Try again.") from exc
 
 
 def _print_monitor_payload(payload: dict, *, as_json: bool) -> None:

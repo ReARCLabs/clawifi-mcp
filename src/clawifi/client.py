@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import re
+import sys
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
-from clawifi.errors import ClawifiAPIError, ClawifiDryRunIgnoredError, ClawifiDryRunUnsupportedError, ClawifiTransportError, parse_retry_after
+from clawifi.errors import (
+    ClawifiAPIError,
+    ClawifiConfigError,
+    ClawifiDryRunIgnoredError,
+    ClawifiDryRunUnsupportedError,
+    ClawifiIgnoredFieldsWarning,
+    ClawifiTransportError,
+    parse_retry_after,
+)
 
 DEFAULT_API_BASE = "https://api.clawifi.dev"
 RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
@@ -21,6 +32,25 @@ MAX_RETRY_AFTER_SECONDS = 10.0
 # for that answer. After it the error is raised with its idempotency_key, to ask again with.
 IN_PROGRESS_MAX_SECONDS = 120.0
 IN_PROGRESS_WAIT_SECONDS = 2.0
+# Waits between attempts when the server names none: half to all of 0.5 s, 1 s, 2 s ...
+BACKOFF_BASE_SECONDS = 0.5
+BACKOFF_MAX_SECONDS = 8.0
+# The connection was refused or dropped, so there is no answer to wait for. A timeout is not here: the call still runs.
+RECONNECT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError)
+DEFAULT_TIMEOUT_SECONDS = 30.0
+# How long to wait for an answer when the caller set no timeout. A page can take the API's 120 s, a call that reads
+# many pages 200 s; giving up sooner loses an answer that is billed. Connecting still gets DEFAULT_TIMEOUT_SECONDS.
+ANSWER_TIMEOUT_SECONDS = {
+    "/fetch": 130.0,
+    "/scrape": 130.0,
+    "/extract": 130.0,
+    "/map": 130.0,
+    "/fetch/batch": 240.0,
+    "/crawl": 240.0,
+    "/search/content": 240.0,
+}
+ANSWER_MARGIN_SECONDS = 10.0  # on top of the timeout_seconds or deadline_seconds a call gives the API
+IGNORED_FIELDS_HEADER = "X-Clawifi-Ignored-Fields"
 DRY_RUN_MIN_API_VERSION = (1, 7, 0)
 # Billable operations that accept dry_run, and the field their first argument fills. The API (1.7.0) also takes
 # dry_run on POST /jobs; any other POST route answers 422 to a dry_run key, even false, so the client sends the key
@@ -40,7 +70,7 @@ ESTIMATE_ROUTES = {
 class ClawifiConfig:
     api_key: str | None = None
     api_base: str = DEFAULT_API_BASE
-    timeout: float = 30.0
+    timeout: float = DEFAULT_TIMEOUT_SECONDS
     max_retries: int = 2
 
     @classmethod
@@ -76,7 +106,9 @@ class _BaseClient:
             timeout=timeout if timeout is not None else env_config.timeout,
             max_retries=max_retries if max_retries is not None else env_config.max_retries,
         )
+        self._timeout_chosen = timeout is not None or self.config.timeout != DEFAULT_TIMEOUT_SECONDS
         self._dry_run_checked = False
+        self._ignored_fields: list[str] = []  # of the last answer; read by the MCP server, which makes one call a client
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "User-Agent": "clawifi/0.4.8"}
@@ -100,6 +132,26 @@ class _BaseClient:
         if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
             return False
         return (method.upper() in {"GET", "HEAD"} or idempotent) and status_code in RETRYABLE_STATUS_CODES
+
+    def _timeout(self, path: str, body: dict[str, Any] | None) -> httpx.Timeout:
+        """The answer may take as long as the call allows the API: its own timeout_seconds or deadline_seconds plus a
+        margin, else the time the route needs, unless the caller chose a timeout."""
+        answer = self.config.timeout
+        allowed = [value for name in ("timeout_seconds", "deadline_seconds") if _is_number(value := (body or {}).get(name))]
+        route = "/" + path.strip("/")
+        if allowed:
+            answer = max(answer, max(allowed) + ANSWER_MARGIN_SECONDS)
+        # in /crawl and the like timeout_seconds is the time of one page, not of the call
+        if not self._timeout_chosen and (not allowed or ANSWER_TIMEOUT_SECONDS.get(route, 0) > ANSWER_TIMEOUT_SECONDS["/fetch"]):
+            answer = max(answer, ANSWER_TIMEOUT_SECONDS.get(route, 0))
+        return httpx.Timeout(self.config.timeout, read=answer)
+
+    def _answer(self, response: httpx.Response, method: str, path: str, key: str | None) -> dict[str, Any]:
+        payload = _decode_response(response, key)
+        self._ignored_fields = [name.strip() for name in response.headers.get(IGNORED_FIELDS_HEADER, "").split(",") if name.strip()]
+        if self._ignored_fields:
+            _warn_ignored_fields(method, path, self._ignored_fields)
+        return payload
 
     def _check_dry_run_manifest(self, manifest: dict[str, Any] | None) -> None:
         version = str((manifest or {}).get("version") or "")
@@ -142,18 +194,22 @@ class Clawifi(_BaseClient):
     def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
         key = self._idempotency_key(method, idempotent, idempotency_key)
         headers = {"Idempotency-Key": key} if key else None
+        timeout = self._timeout(path, json)
         retries_left = self.config.max_retries
         running_until: float | None = None
         while True:
             try:
-                response = self._client.request(method, self._url(path), json=json, params=params, headers=headers)
-                if response.status_code < 400:
-                    return _decode_response(response)
-                payload = _decode_response(response)
-            except (httpx.HTTPError, ClawifiTransportError) as exc:
-                raise ClawifiTransportError(str(exc), idempotency_key=key) from exc
-            retry_after = parse_retry_after(response.headers.get("Retry-After"))
-            failure = ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
+                response = self._client.request(method, self._url(path), json=json, params=params, headers=headers, timeout=timeout)
+            except httpx.HTTPError as exc:
+                if retries_left > 0 and isinstance(exc, RECONNECT_ERRORS) and (key is not None or method.upper() in {"GET", "HEAD"}):
+                    time.sleep(_backoff(self.config.max_retries - retries_left))
+                    retries_left -= 1
+                    continue
+                raise ClawifiTransportError(str(exc) or type(exc).__name__, idempotency_key=key) from exc
+            if response.status_code < 400:
+                return self._answer(response, method, path, key)
+            failure = _api_error(response)
+            retry_after = failure.retry_after
             failure.idempotency_key = key
             if failure.code == "idempotency_key_in_progress" and self.config.max_retries > 0:
                 now = time.monotonic()
@@ -164,9 +220,8 @@ class Clawifi(_BaseClient):
                 continue
             if retries_left <= 0 or not self._should_retry(method, idempotent or key is not None, response.status_code, retry_after):
                 raise failure
+            time.sleep(_backoff(self.config.max_retries - retries_left) if retry_after is None else retry_after)
             retries_left -= 1
-            if retry_after:
-                time.sleep(retry_after)
 
     def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.request("GET", path, params=params)
@@ -210,6 +265,11 @@ class Clawifi(_BaseClient):
     def fetch(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return self._billable("fetch", url, kwargs, dry_run)
 
+    def fetch_batch(self, urls: list[str], *, idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Read up to 10 URLs in one call. questions= takes one question for each URL, in the same order."""
+        _refuse_dry_run("fetch_batch", kwargs, "price each URL with estimate('fetch', ...)")
+        return self.post("/fetch/batch", json={"urls": list(urls), **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
     def scrape(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return self._billable("scrape", url, kwargs, dry_run)
 
@@ -227,6 +287,11 @@ class Clawifi(_BaseClient):
             kwargs["full"] = full
         return self._billable("search_content", query, kwargs, dry_run)
 
+    def search_papers(self, query: str, *, source: str = "openalex", idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Search academic papers: {success, results, errors, ...}. An engine that failed is named in errors."""
+        _refuse_dry_run("search_papers", kwargs, "see https://clawifi.dev/pricing")
+        return self.post("/academic/search", json={"query": query, "source": source, "envelope": True, **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
     def extract(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return self._billable("extract", url, kwargs, dry_run)
 
@@ -234,7 +299,25 @@ class Clawifi(_BaseClient):
         return self._billable("map", url, kwargs, dry_run)
 
     def crawl(self, seed_url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+        """Crawl and wait for the pages in one call. There is no crawl_id: use start_crawl for more than a few pages."""
         return self._billable("crawl", seed_url, kwargs, dry_run)
+
+    def start_crawl(self, seed_url: str, *, idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Start a crawl in the background; follow it with poll_crawl(run["crawl_id"])."""
+        _refuse_dry_run("start_crawl", kwargs, "price it with estimate('crawl', ...)")
+        return self.post("/crawls", json={"seed_url": seed_url, **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
+    def stop_crawl(self, crawl_id: str) -> dict[str, Any]:
+        """Stop a background crawl; the pages read so far stay."""
+        return self.post(f"/crawls/{crawl_id}/stop")
+
+    def resume_crawl(self, crawl_id: str, *, idempotency_key: str | None = None) -> dict[str, Any]:
+        """Go on with a stopped, interrupted or credits_exhausted crawl."""
+        return self.post(f"/crawls/{crawl_id}/resume", idempotent=True, idempotency_key=idempotency_key)
+
+    def delete_crawl(self, crawl_id: str) -> None:
+        """Delete a background crawl and its record."""
+        self.request("DELETE", f"/crawls/{crawl_id}")
 
     def create_job(self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
         return self.post("/jobs", json={"operation": operation, "payload": payload}, idempotent=True, idempotency_key=idempotency_key)
@@ -267,7 +350,10 @@ class Clawifi(_BaseClient):
         return self.get("/account/me")
 
     def credits(self) -> dict[str, Any]:
-        return self.get("/usage")
+        """balance is what can be spent now and monthly_credit_used what was spent this month. total_events and
+        total_units count recorded calls (a free one too), not credits."""
+        usage = self.get("/usage")
+        return _credits(usage, self.account())
 
     def billing_plans(self) -> dict[str, Any]:
         """Plans, credit packs and credit_costs (credits per operation). Needs no API key."""
@@ -304,18 +390,22 @@ class AsyncClawifi(_BaseClient):
     async def request(self, method: str, path: str, *, json: dict[str, Any] | None = None, params: dict[str, Any] | None = None, idempotent: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
         key = self._idempotency_key(method, idempotent, idempotency_key)
         headers = {"Idempotency-Key": key} if key else None
+        timeout = self._timeout(path, json)
         retries_left = self.config.max_retries
         running_until: float | None = None
         while True:
             try:
-                response = await self._client.request(method, self._url(path), json=json, params=params, headers=headers)
-                if response.status_code < 400:
-                    return _decode_response(response)
-                payload = _decode_response(response)
-            except (httpx.HTTPError, ClawifiTransportError) as exc:
-                raise ClawifiTransportError(str(exc), idempotency_key=key) from exc
-            retry_after = parse_retry_after(response.headers.get("Retry-After"))
-            failure = ClawifiAPIError.from_response(response.status_code, payload, request_id=response.headers.get("X-Clawifi-Request-ID"), retry_after=retry_after)
+                response = await self._client.request(method, self._url(path), json=json, params=params, headers=headers, timeout=timeout)
+            except httpx.HTTPError as exc:
+                if retries_left > 0 and isinstance(exc, RECONNECT_ERRORS) and (key is not None or method.upper() in {"GET", "HEAD"}):
+                    await asyncio.sleep(_backoff(self.config.max_retries - retries_left))
+                    retries_left -= 1
+                    continue
+                raise ClawifiTransportError(str(exc) or type(exc).__name__, idempotency_key=key) from exc
+            if response.status_code < 400:
+                return self._answer(response, method, path, key)
+            failure = _api_error(response)
+            retry_after = failure.retry_after
             failure.idempotency_key = key
             if failure.code == "idempotency_key_in_progress" and self.config.max_retries > 0:
                 now = time.monotonic()
@@ -326,9 +416,8 @@ class AsyncClawifi(_BaseClient):
                 continue
             if retries_left <= 0 or not self._should_retry(method, idempotent or key is not None, response.status_code, retry_after):
                 raise failure
+            await asyncio.sleep(_backoff(self.config.max_retries - retries_left) if retry_after is None else retry_after)
             retries_left -= 1
-            if retry_after:
-                await asyncio.sleep(retry_after)
 
     async def get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("GET", path, params=params)
@@ -372,6 +461,11 @@ class AsyncClawifi(_BaseClient):
     async def fetch(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return await self._billable("fetch", url, kwargs, dry_run)
 
+    async def fetch_batch(self, urls: list[str], *, idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Read up to 10 URLs in one call. questions= takes one question for each URL, in the same order."""
+        _refuse_dry_run("fetch_batch", kwargs, "price each URL with estimate('fetch', ...)")
+        return await self.post("/fetch/batch", json={"urls": list(urls), **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
     async def scrape(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return await self._billable("scrape", url, kwargs, dry_run)
 
@@ -389,6 +483,11 @@ class AsyncClawifi(_BaseClient):
             kwargs["full"] = full
         return await self._billable("search_content", query, kwargs, dry_run)
 
+    async def search_papers(self, query: str, *, source: str = "openalex", idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Search academic papers: {success, results, errors, ...}. An engine that failed is named in errors."""
+        _refuse_dry_run("search_papers", kwargs, "see https://clawifi.dev/pricing")
+        return await self.post("/academic/search", json={"query": query, "source": source, "envelope": True, **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
     async def extract(self, url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         return await self._billable("extract", url, kwargs, dry_run)
 
@@ -396,7 +495,25 @@ class AsyncClawifi(_BaseClient):
         return await self._billable("map", url, kwargs, dry_run)
 
     async def crawl(self, seed_url: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+        """Crawl and wait for the pages in one call. There is no crawl_id: use start_crawl for more than a few pages."""
         return await self._billable("crawl", seed_url, kwargs, dry_run)
+
+    async def start_crawl(self, seed_url: str, *, idempotency_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Start a crawl in the background; follow it with poll_crawl(run["crawl_id"])."""
+        _refuse_dry_run("start_crawl", kwargs, "price it with estimate('crawl', ...)")
+        return await self.post("/crawls", json={"seed_url": seed_url, **kwargs}, idempotent=True, idempotency_key=idempotency_key)
+
+    async def stop_crawl(self, crawl_id: str) -> dict[str, Any]:
+        """Stop a background crawl; the pages read so far stay."""
+        return await self.post(f"/crawls/{crawl_id}/stop")
+
+    async def resume_crawl(self, crawl_id: str, *, idempotency_key: str | None = None) -> dict[str, Any]:
+        """Go on with a stopped, interrupted or credits_exhausted crawl."""
+        return await self.post(f"/crawls/{crawl_id}/resume", idempotent=True, idempotency_key=idempotency_key)
+
+    async def delete_crawl(self, crawl_id: str) -> None:
+        """Delete a background crawl and its record."""
+        await self.request("DELETE", f"/crawls/{crawl_id}")
 
     async def create_job(self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
         return await self.post("/jobs", json={"operation": operation, "payload": payload}, idempotent=True, idempotency_key=idempotency_key)
@@ -431,7 +548,10 @@ class AsyncClawifi(_BaseClient):
         return await self.get("/account/me")
 
     async def credits(self) -> dict[str, Any]:
-        return await self.get("/usage")
+        """balance is what can be spent now and monthly_credit_used what was spent this month. total_events and
+        total_units count recorded calls (a free one too), not credits."""
+        usage = await self.get("/usage")
+        return _credits(usage, await self.account())
 
     async def billing_plans(self) -> dict[str, Any]:
         """Plans, credit packs and credit_costs (credits per operation). Needs no API key."""
@@ -467,7 +587,7 @@ def _clean_key(api_key: str | None) -> str | None:
     if not key:
         return None
     if not _KEY_CHARS.fullmatch(key):
-        raise ValueError(
+        raise ClawifiConfigError(
             "Clawifi API key contains whitespace, control or non-ASCII characters; check CLAWIFI_API_KEY "
             "(copy the key again without line breaks or spaces)"
         )
@@ -495,19 +615,67 @@ def _checked_dry_run(path: str, result: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _refuse_dry_run(operation: str, body: dict[str, Any]) -> None:
+def _refuse_dry_run(operation: str, body: dict[str, Any], reason: str = "it is not billed per call") -> None:
     """Drop a dry_run key on a route that cannot dry-run (the API would answer 422 even to false); refuse True."""
     if "dry_run" in body and _dry_run_flag(body.pop("dry_run")):
-        raise ClawifiDryRunUnsupportedError(f"{operation} cannot be dry-run; it is not billed per call")
+        raise ClawifiDryRunUnsupportedError(f"{operation} cannot be dry-run; {reason}")
 
 
-def _decode_response(response: httpx.Response) -> dict[str, Any]:
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _backoff(attempt: int) -> float:
+    ceiling = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** min(attempt, 16))
+    return random.uniform(ceiling / 2, ceiling)
+
+
+def _warn_ignored_fields(method: str, path: str, names: list[str]) -> None:
+    """Warn at the caller's line: the first frame outside this module."""
+    level, frame = 1, sys._getframe()
+    while frame.f_back is not None and frame.f_code.co_filename == __file__:
+        level, frame = level + 1, frame.f_back
+    warnings.warn(
+        f"{method.upper()} /{path.strip('/')} does not know {', '.join(names)}: the API ignored it. Check the spelling.",
+        ClawifiIgnoredFieldsWarning,
+        stacklevel=level,
+    )
+
+
+def _credits(usage: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
+    balance = account.get("balance")  # None on a self-run API, which counts down from its monthly limit
+    fields = ("plan", "monthly_credit_limit", "monthly_credit_used", "monthly_credit_remaining", "credit_renews_at")
+    return {
+        **usage,
+        **{name: account[name] for name in fields if name in account},
+        "balance": account.get("monthly_credit_remaining") if balance is None else balance,
+    }
+
+
+def _api_error(response: httpx.Response) -> ClawifiAPIError:
+    """The error of a status of 400 or more. A gateway's HTML page has no JSON body, but its status counts as much."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    return ClawifiAPIError.from_response(
+        response.status_code,
+        payload if isinstance(payload, dict) else {},
+        request_id=response.headers.get("X-Clawifi-Request-ID"),
+        retry_after=parse_retry_after(response.headers.get("Retry-After")),
+    )
+
+
+def _decode_response(response: httpx.Response, key: str | None = None) -> dict[str, Any]:
+    if not response.content.strip():  # 204: a DELETE that worked
+        return {}
     try:
         payload = response.json()
     except ValueError as exc:
-        raise ClawifiTransportError("Clawifi response was not JSON") from exc
+        kind = response.headers.get("Content-Type", "").split(";")[0]
+        raise ClawifiTransportError(f"Clawifi response was not JSON{f' ({kind})' if kind else ''}", idempotency_key=key) from exc
     if not isinstance(payload, dict):
-        raise ClawifiTransportError("Clawifi response JSON must be an object")
+        raise ClawifiTransportError("Clawifi response JSON must be an object", idempotency_key=key)
     return payload
 
 

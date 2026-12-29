@@ -8,7 +8,10 @@ import httpx
 
 
 def fixture_root(start: Path | None = None) -> Path:
-    current = (start or Path(__file__).resolve()).parent
+    """The fixtures that ship with this package, or the tests/fixtures/sdk found upwards from ``start``."""
+    if start is None:
+        return Path(__file__).resolve().parent / "fixtures" / "sdk"
+    current = start.parent
     for candidate in [current, *current.parents]:
         manifest = candidate / "tests" / "fixtures" / "sdk" / "manifest.json"
         if manifest.exists():
@@ -32,16 +35,21 @@ def fixture_transport(*, errors: set[str] | None = None, root: Path | None = Non
         metadata = routes.get(route_key)
         if metadata is None and route_key.startswith("GET /jobs/"):
             metadata = routes["POST /jobs"]
-        if metadata is None and route_key.startswith("GET /crawls/"):
+        # a background crawl: a run that has finished, with the pages of the POST /crawl fixture
+        crawl_run = metadata is None and (route_key == "POST /crawls" or route_key.startswith("GET /crawls/"))
+        if crawl_run:
             metadata = routes["POST /crawl"]
         if metadata is None:
             return httpx.Response(404, json=_not_found_payload(route_key), headers={"X-Clawifi-Request-ID": "req_sdk_fixture"})
 
         fixture_name = metadata["error_fixture"] if route_key in error_routes else metadata["success_fixture"]
         status_code = 422 if route_key in error_routes else 200
+        payload = _load_json(fixture_dir / fixture_name)
+        if crawl_run and status_code == 200:
+            payload = {"crawl_id": "crawl_sdk_fixture", "status": "succeeded", **payload}
         return httpx.Response(
             status_code,
-            json=_load_json(fixture_dir / fixture_name),
+            json=payload,
             headers={"X-Clawifi-Request-ID": "req_sdk_fixture"},
         )
 
