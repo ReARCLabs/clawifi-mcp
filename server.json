@@ -17,17 +17,17 @@
       "transport": {
         "type": "stdio"
       },
-      "runtimeHint": "python",
+      "runtimeHint": "uvx",
       "runtimeArguments": [
         {
-          "type": "positional",
-          "value": "-m",
-          "valueHint": "module-flag"
+          "type": "named",
+          "name": "--from",
+          "value": "clawifi==0.4.8"
         },
         {
           "type": "positional",
-          "value": "clawifi.mcp_server",
-          "valueHint": "module"
+          "value": "clawifi-mcp",
+          "valueHint": "command"
         }
       ],
       "environmentVariables": [

@@ -68,6 +68,23 @@ def test_version_is_the_same_everywhere():
     assert re.search(rf"^## {re.escape(version)} ", (root / "CHANGELOG.md").read_text(), re.M)
 
 
+def test_the_registry_entry_starts_the_mcp_server():
+    """A client joins runtimeHint and runtimeArguments into the command line. The package has two commands, and the one
+    named like the package is the CLI, so the entry has to name the server, in the version of this release."""
+    import json
+    import tomllib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    package = json.loads((root / "server.json").read_text())["packages"][0]
+    line = [package["runtimeHint"]]
+    for argument in package["runtimeArguments"]:
+        line += [argument["name"], argument["value"]] if argument["type"] == "named" else [argument["value"]]
+    assert line == ["uvx", "--from", f"clawifi=={project['version']}", "clawifi-mcp"]
+    assert project["scripts"]["clawifi-mcp"] == "clawifi.mcp_server:run"
+
+
 class _FakeEstimator:
     calls: list = []
     error: Exception | None = None
