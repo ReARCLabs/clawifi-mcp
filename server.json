@@ -3,7 +3,7 @@
   "name": "io.github.atakanelik34/clawifi-mcp",
   "title": "Clawifi",
   "description": "Web search and page reading for AI agents: search, read, map, crawl and extract, with sources.",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "websiteUrl": "https://clawifi.dev",
   "repository": {
     "source": "github",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "clawifi",
-      "version": "0.4.8",
+      "version": "0.4.9",
       "transport": {
         "type": "stdio"
       },
@@ -22,7 +22,7 @@
         {
           "type": "named",
           "name": "--from",
-          "value": "clawifi==0.4.8"
+          "value": "clawifi==0.4.9"
         },
         {
           "type": "positional",

@@ -111,7 +111,7 @@ class _BaseClient:
         self._ignored_fields: list[str] = []  # of the last answer; read by the MCP server, which makes one call a client
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json", "User-Agent": "clawifi/0.4.8"}
+        headers = {"Accept": "application/json", "User-Agent": "clawifi/0.4.9"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers

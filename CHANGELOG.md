@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.4.9 (2026-12-30)
 
-Texts only. No SDK, CLI or MCP behaviour change.
+The client waits as long as the API may take, tries again safely, and the command line asks for the password.
 
+- A call waits for the time its route needs (130 seconds for one page or a map, 240 for `crawl`, `search_content` and `fetch_batch`) instead of 30. Your own `timeout` stays as you set it.
+- A lost connection, a `429` and a `5xx` are tried again with the same idempotency key, so a call is charged once. An HTML error page keeps its status.
+- New methods: `fetch_batch`, `search_papers`, `start_crawl`, `stop_crawl`, `resume_crawl`, `delete_crawl`. `poll_crawl` follows a crawl that `start_crawl` began.
+- `credits()` returns `balance` and `monthly_credit_used`.
+- A field the API does not know is named in a `ClawifiIgnoredFieldsWarning`.
+- `clawifi signup`, `login` and `verify-email` ask for the password without showing it; `verify-email` prints the first API key. `clawifi --version` works.
+- The local MCP server has `start_crawl`, reports its own version, names ignored fields and returns a page's text once.
+- `server.json` starts the MCP server. The entry of 0.4.8 started the command line.
+- `clawifi.testing.fixture_transport()` works from the installed package.
 - README, `GEMINI.md` and the skill: the hosted server (Clawifi 1.21.0) takes `find` and `questions` on `read`, and `detail` on all five tools.
 - The skill is the same file as clawifi.dev/agent-onboarding/skill.md again. It gains a plain HTTP call for clients without MCP and says that a PDF costs 2 credits for each started 50 pages.
 
