@@ -88,7 +88,9 @@ def _call(fn: Callable[[Clawifi], dict[str, Any]]) -> dict[str, Any]:
         raise ToolError(_api_error_text(exc)) from exc
     except ClawifiTransportError as exc:
         raise ToolError(_transport_error_text(exc)) from exc
-    except ClawifiError as exc:
+    except (ClawifiError, ValueError, TypeError, httpx.InvalidURL) as exc:
+        # the plain ones are a setting or an argument that cannot be used, such as CLAWIFI_TIMEOUT=30s: mcp 2.4 would
+        # tell the client only that the tool failed
         raise ToolError(redact(exc)) from exc
 
 

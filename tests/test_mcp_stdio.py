@@ -42,8 +42,8 @@ def api():
 
 
 class Session:
-    def __init__(self, base: str, key: str = "clawifi_live_test", protocol: str = "2025-06-18"):
-        env = {**os.environ, "PYTHONPATH": SRC, "CLAWIFI_API_KEY": key, "CLAWIFI_API_BASE": base}
+    def __init__(self, base: str, key: str = "clawifi_live_test", protocol: str = "2025-06-18", **settings: str):
+        env = {**os.environ, "PYTHONPATH": SRC, "CLAWIFI_API_KEY": key, "CLAWIFI_API_BASE": base, **settings}
         self.process = subprocess.Popen(
             [sys.executable, "-m", "clawifi.mcp_server"], env=env, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -113,4 +113,20 @@ def test_a_broken_key_is_explained_to_the_client_without_showing_it(api):
     with Session(base, key="clawifi_live_SECRET\nX: y") as session:
         failed, text = session.call("fetch", {"url": "https://example.com"})
     assert failed and "CLAWIFI_API_KEY" in text and "SECRET" not in text
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "settings,name,arguments,reason",
+    [
+        ({"CLAWIFI_TIMEOUT": "30s"}, "fetch", {"url": "https://example.com"}, "30s"),
+        ({"CLAWIFI_MAX_RETRIES": "two"}, "account", {}, "two"),
+        ({}, "get_crawl", {"crawl_id": "a\nb"}, "non-printable"),
+    ],
+)
+def test_a_setting_or_argument_that_cannot_be_used_is_named(api, settings, name, arguments, reason):
+    base, asked = api
+    with Session(base, **settings) as session:
+        failed, text = session.call(name, arguments)
+    assert failed and reason in text
     assert asked == []

@@ -5,7 +5,7 @@
 The package installs next to version 2 of the `mcp` library.
 
 - `mcp>=1.30.0,<3`, without 2.0 and 2.1, which carry security advisories. Before, `clawifi` could not share an environment with `langchain[mcp]` or with anything else that needs `mcp` 2.
-- The local MCP server runs on both versions, with the same tools and inputs. A key that cannot be sent is explained on both.
+- The local MCP server runs on both versions, with the same tools and inputs. A key or a setting that cannot be used is explained on both.
 - The client and the command line did not change.
 
 ## 0.4.9 (2026-12-30)
