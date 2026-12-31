@@ -4,8 +4,6 @@ import os
 from typing import Annotated, Any, Callable
 
 import httpx
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -13,22 +11,44 @@ from clawifi import __version__
 from clawifi.client import ESTIMATE_ROUTES, RECONNECT_ERRORS, Clawifi
 from clawifi.errors import ClawifiAPIError, ClawifiConfigError, ClawifiError, ClawifiTransportError, redact
 
-class _StrictFastMCP(FastMCP):
-    """FastMCP that refuses arguments a tool does not declare. FastMCP drops them, so {"kwargs": {"dry_run": true}}
-    (the 0.3.0 pre-release schema) or a misspelt option would run the call as if it had not been given."""
+try:  # mcp 2 renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as _Server
+    from mcp.server.mcpserver.exceptions import ToolError
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        declared = {tool.name: set(tool.inputSchema.get("properties", {})) for tool in await self.list_tools()}
+    _NAMED: dict[str, Any] = {"version": __version__}  # else initialize names no version
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP as _Server
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    _NAMED = {}
+
+
+class _StrictServer(_Server):
+    """The library's server, but it refuses arguments a tool does not declare. The library drops them, so
+    {"kwargs": {"dry_run": true}} (the 0.3.0 pre-release schema) or a misspelt option would run the call as if it had
+    not been given."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *context: Any) -> Any:
+        # by_alias: the attribute is inputSchema in mcp 1 and input_schema in mcp 2, the protocol's name is the same
+        tools = [tool.model_dump(by_alias=True) for tool in await self.list_tools()]
+        declared = {tool["name"]: set(tool["inputSchema"].get("properties", {})) for tool in tools}
         if name in declared:
             unknown = sorted(set(arguments or {}) - declared[name])
             if unknown:
                 hint = " (put other API fields in options)" if "options" in declared[name] else ""
                 raise ToolError(f"{name} does not take {', '.join(unknown)}{hint}; nothing was sent")
-        return await super().call_tool(name, arguments)
+        try:
+            return await super().call_tool(name, arguments, *context)
+        except ToolError as exc:
+            # mcp 2.4 keeps the text of any other exception from the client, and this one says what is wrong with the key
+            if isinstance(exc.__cause__, ClawifiConfigError):
+                raise ToolError(f"Error executing tool {name}: {exc.__cause__}") from exc.__cause__
+            raise
 
 
-mcp = _StrictFastMCP("clawifi")
-mcp._mcp_server.version = __version__  # else initialize names the version of the mcp library
+mcp = _StrictServer("clawifi", **_NAMED)
+if not _NAMED:  # mcp 1 has no parameter for it, and initialize would name the version of the mcp library
+    mcp._mcp_server.version = __version__
 
 # Reads of the open web: they change nothing, and repeating one gives the same answer (they are still billed,
 # like the hosted server's fetch_url, scrape_url, search_free and map_site, which carry the same hints).
@@ -46,7 +66,7 @@ def _client() -> Clawifi:
 
 
 NO_DRY_RUN = "dry_run is not supported on this tool; use the estimate tool to price a call"
-# Shown in every billable tool's schema so an agent sees it is refused rather than silently ignored (FastMCP drops
+# Shown in every billable tool's schema so an agent sees it is refused rather than silently ignored (the library drops
 # unknown arguments, which would turn an intended dry run into a real, billed call).
 DryRun = Annotated[Any, Field(description="Not supported here: leave it out and use the estimate tool to price a call.")]
 Options = Annotated[
@@ -68,7 +88,9 @@ def _call(fn: Callable[[Clawifi], dict[str, Any]]) -> dict[str, Any]:
         raise ToolError(_api_error_text(exc)) from exc
     except ClawifiTransportError as exc:
         raise ToolError(_transport_error_text(exc)) from exc
-    except ClawifiError as exc:
+    except (ClawifiError, ValueError, TypeError, httpx.InvalidURL) as exc:
+        # the plain ones are a setting or an argument that cannot be used, such as CLAWIFI_TIMEOUT=30s: mcp 2.4 would
+        # tell the client only that the tool failed
         raise ToolError(redact(exc)) from exc
 
 
