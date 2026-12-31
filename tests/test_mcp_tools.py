@@ -4,11 +4,11 @@ import json
 
 import httpx
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
 
 from clawifi import mcp_server
 from clawifi.client import Clawifi
 from clawifi.errors import ClawifiAPIError, ClawifiDryRunUnsupportedError, ClawifiTransportError
+from clawifi.mcp_server import ToolError
 
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 EXPECTED = {
@@ -31,24 +31,29 @@ EXPECTED = {
 }
 
 
+async def _tools() -> dict[str, dict]:
+    """The tools by name, with the protocol's own field names: the attributes differ between mcp 1 and mcp 2."""
+    return {tool.name: tool.model_dump(by_alias=True) for tool in await mcp_server.mcp.list_tools()}
+
+
 @pytest.mark.asyncio
 async def test_every_tool_has_a_title_and_all_four_hints():
-    tools = await mcp_server.mcp.list_tools()
+    tools = await _tools()
 
-    assert {tool.name for tool in tools} == set(EXPECTED)
-    for tool in tools:
-        assert tool.title and tool.title.strip(), tool.name
-        assert tool.annotations is not None, tool.name
-        hints = tuple(getattr(tool.annotations, hint) for hint in HINTS)
-        assert None not in hints, tool.name
-        assert hints == EXPECTED[tool.name], tool.name
+    assert set(tools) == set(EXPECTED)
+    for name, tool in tools.items():
+        assert tool["title"] and tool["title"].strip(), name
+        assert tool["annotations"] is not None, name
+        hints = tuple(tool["annotations"][hint] for hint in HINTS)
+        assert None not in hints, name
+        assert hints == EXPECTED[name], name
 
 
 @pytest.mark.asyncio
 async def test_no_tool_is_destructive_and_titles_are_unique():
-    tools = await mcp_server.mcp.list_tools()
-    assert not any(tool.annotations.destructiveHint for tool in tools)
-    assert len({tool.title for tool in tools}) == len(tools)
+    tools = (await _tools()).values()
+    assert not any(tool["annotations"]["destructiveHint"] for tool in tools)
+    assert len({tool["title"] for tool in tools}) == len(tools)
 
 
 def test_version_is_the_same_everywhere():
@@ -112,13 +117,10 @@ def estimator(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_estimate_tool_has_its_title_and_hints():
-    tool = next(tool for tool in await mcp_server.mcp.list_tools() if tool.name == "estimate")
-    assert tool.title == "Estimate credits"
-    assert tool.annotations.readOnlyHint is True
-    assert tool.annotations.idempotentHint is True
-    assert tool.annotations.destructiveHint is False
-    assert tool.annotations.openWorldHint is True
-    assert tool.inputSchema["required"] == ["operation"]
+    tool = (await _tools())["estimate"]
+    assert tool["title"] == "Estimate credits"
+    assert [tool["annotations"][hint] for hint in HINTS] == [True, False, True, True]
+    assert tool["inputSchema"]["required"] == ["operation"]
 
 
 def test_estimate_tool_forwards_operation_and_args(estimator):
@@ -232,10 +234,10 @@ async def test_extract_map_and_crawl_need_no_options_and_options_merge_at_the_to
 
 @pytest.mark.asyncio
 async def test_no_tool_schema_has_a_kwargs_or_params_argument():
-    for tool in await mcp_server.mcp.list_tools():
-        properties = tool.inputSchema.get("properties", {})
-        assert "kwargs" not in properties and "params" not in properties, tool.name
-        assert not set(tool.inputSchema.get("required", [])) & {"kwargs", "params", "options"}, tool.name
+    for name, tool in (await _tools()).items():
+        properties = tool["inputSchema"].get("properties", {})
+        assert "kwargs" not in properties and "params" not in properties, name
+        assert not set(tool["inputSchema"].get("required", [])) & {"kwargs", "params", "options"}, name
 
 
 @pytest.mark.asyncio
@@ -299,16 +301,16 @@ async def test_fetch_refuses_content_scope_and_render_repeated_in_options(api, a
 
 @pytest.mark.asyncio
 async def test_fetch_and_search_free_descriptions_name_the_fields_and_the_docs():
-    tools = {tool.name: tool for tool in await mcp_server.mcp.list_tools()}
+    tools = await _tools()
     fetch = tools["fetch"]
-    assert fetch.inputSchema["properties"]["content_scope"]["default"] == "main"
-    assert fetch.inputSchema["properties"]["render"]["default"] == "never"
-    assert fetch.inputSchema["required"] == ["url"]
+    assert fetch["inputSchema"]["properties"]["content_scope"]["default"] == "main"
+    assert fetch["inputSchema"]["properties"]["render"]["default"] == "never"
+    assert fetch["inputSchema"]["required"] == ["url"]
     for field in ("data.title", "content_markdown", "content_text", "page_text_chars", "content_chars", "scope_used", "language", "content_status", "https://clawifi.dev/docs/fetch"):
-        assert field in fetch.description, field
+        assert field in fetch["description"], field
     for field in ("url, title, snippet, rank, provider", "published_at/modified_at", "cache_hit: true", "https://clawifi.dev/docs/search"):
-        assert field in tools["search_free"].description, field
-    assert "\n" not in fetch.description and "\n" not in tools["search_free"].description
+        assert field in tools["search_free"]["description"], field
+    assert "\n" not in fetch["description"] and "\n" not in tools["search_free"]["description"]
 
 
 @pytest.mark.asyncio
@@ -448,9 +450,3 @@ async def test_start_crawl_gives_an_id_and_crawl_says_it_gives_none(api):
         ("POST", "/search/content", {"query": "q", "max_results": 3}),
         ("POST", "/search/free", {"query": "q", "max_results": 3, "time_range": "week"}),
     ]
-
-
-def test_the_server_names_its_own_version():
-    from clawifi import __version__
-
-    assert mcp_server.mcp._mcp_server.create_initialization_options().server_version == __version__

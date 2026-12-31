@@ -13,7 +13,7 @@ from clawifi.mcp_setup import WRITABLE_CLIENTS, run_init
 
 
 DEFAULT_API_BASE = "https://api.clawifi.dev"
-CLI_VERSION = "0.4.9"
+CLI_VERSION = "0.4.10"
 PASSWORD_HELP = "Asked for, without showing it, when left out: a password on the command line stays in the shell history."
 # A sign-up from this CLI tells the API where it came from (the API keeps it with the new account, as it does for a
 # website sign-up that arrived through a campaign link). Slugs only: no email, machine or user data.
@@ -408,7 +408,7 @@ def _error_message(body: str) -> str:
 
 def _request(method: str, url: str, *, json_body: dict | None = None, token: str | None = None) -> dict:
     body = json.dumps(json_body or {}, separators=(",", ":")).encode("utf-8") if json_body is not None else None
-    headers = {"Content-Type": "application/json", "User-Agent": "clawifi-cli/0.4.9 (+https://clawifi.dev)"}
+    headers = {"Content-Type": "application/json", "User-Agent": "clawifi-cli/0.4.10 (+https://clawifi.dev)"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
